@@ -156,31 +156,31 @@ struct Space {
 /// pulls bringing the box to sq with the player at sq + d.
 type Dist = Vec<[u32; 4]>;
 
-struct Yass {
-    stride: usize,
-    n: usize,
+pub(crate) struct Yass {
+    pub(crate) stride: usize,
+    pub(crate) n: usize,
     off: [isize; 4],
     // Static board (after YASS's normalization).
-    wall: Vec<bool>,
-    goal: Vec<bool>,
-    illegal: Vec<bool>,
-    box_reach: Vec<bool>,
-    gate: Vec<bool>,
+    pub(crate) wall: Vec<bool>,
+    pub(crate) goal: Vec<bool>,
+    pub(crate) illegal: Vec<bool>,
+    pub(crate) box_reach: Vec<bool>,
+    pub(crate) gate: Vec<bool>,
     tunnel: Vec<bool>,
     /// Box starting squares as in the level text (before tube filling).
     start_flag: Vec<bool>,
     start_player: usize,
     /// Box starting squares, numbered in scan order.
-    starts: Vec<usize>,
+    pub(crate) starts: Vec<usize>,
     box_reach_count: usize,
-    goal_count: usize,
+    pub(crate) goal_count: usize,
     /// target_dist[g][sq]: pulls from goal g to sq on the empty board.
-    target_dist: Vec<Vec<u32>>,
+    pub(crate) target_dist: Vec<Vec<u32>>,
     // Search state.
     boxes: Vec<bool>,
-    player: usize,
+    pub(crate) player: usize,
     /// Goals, then parking squares (pseudo goals) in the order they appear.
-    targets: Vec<usize>,
+    pub(crate) targets: Vec<usize>,
     /// For each target, the starting squares a box on it can be pulled to
     /// (empty for parking squares) and how many of them are still unused.
     edge_set: Vec<Vec<bool>>,
@@ -208,7 +208,7 @@ struct Yass {
 impl Yass {
     /// The padded grid with YASS's normalization and static square
     /// classification (`InitializeGame` up to the packing order).
-    fn new(board: &Board, deadline: Instant) -> Option<Yass> {
+    pub(crate) fn new(board: &Board, deadline: Instant) -> Option<Yass> {
         let stride = board.width + 2;
         let n = stride * (board.height + 2);
         let s = stride as isize;

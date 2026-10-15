@@ -59,6 +59,11 @@ pub struct Board {
     /// canonicalized over the group (arena nodes keep actual states, so
     /// reconstruction is unaffected).
     pub automorphisms: Vec<Vec<u16>>,
+    /// Grid cells that are wall in the level text (`#`, or a box parked on
+    /// a goal the player can never reach). Cells that are neither a square
+    /// nor a wall lie outside the level (or in a sealed-off hole); YASS's
+    /// patterns tell the two apart (yassdeadsets.rs).
+    pub wall_cells: Vec<bool>,
 }
 
 /// Split a level-collection file into individual levels.
@@ -333,6 +338,13 @@ impl Board {
         }
 
         let start_player = sq_index[player_cell];
+        let mut wall_cells = vec![false; width * height];
+        for (y, row) in level.rows.iter().enumerate() {
+            for (x, &c) in row.iter().enumerate() {
+                let cell = y * width + x;
+                wall_cells[cell] = c == b'#' || (c == b'*' && !reachable[cell]);
+            }
+        }
         Ok(Board {
             name: level.name.clone(),
             width,
@@ -352,6 +364,7 @@ impl Board {
             start_boxes,
             start_player,
             automorphisms,
+            wall_cells,
         })
     }
 }

@@ -14,6 +14,7 @@ mod solver;
 #[cfg(test)]
 mod tests;
 mod verify;
+mod yassdeadsets;
 mod yassorder;
 mod yasscorral;
 
@@ -260,7 +261,7 @@ fn main() {
              \x20 [--portfolio optimal,backward,backward:W,backward-greedy,backward-macro,fess]   (default: optimal,fess,backward-greedy,backward-macro)\n\
              \x20 [--mode auto|optimal|greedy|weighted:W|backward|fess]\n\
              \x20 [--memory-limit GB]   (default: half of RAM)  [--max-nodes N] [--no-corral]\n\
-             \x20 [--solutions FILE] [--quiet] [--show-plan] [--yass-order]"
+             \x20 [--solutions FILE] [--quiet] [--show-plan] [--yass-order] [--yass-deadsets]"
         );
         std::process::exit(2);
     }
@@ -275,6 +276,7 @@ fn main() {
     let mut fess_mode = false;
     let mut show_plan = false;
     let mut yass_order = false;
+    let mut yass_deadsets = false;
     let mut portfolio: Vec<Strategy> = Strategy::DEFAULT.to_vec();
     let mut memory_limit = default_memory_limit();
 
@@ -325,6 +327,9 @@ fn main() {
             "--show-plan" => show_plan = true,
             // Print YASS's packing order (yassorder.rs) as "x y phase parking home".
             "--yass-order" => yass_order = true,
+            // Print YASS's precalculated deadlock sets (yassdeadsets.rs) in the
+            // instrumented YASS's dump format (YASS square numbers).
+            "--yass-deadsets" => yass_deadsets = true,
             "--portfolio" => {
                 let list = it.next().expect("--portfolio a,b,...");
                 portfolio = list
@@ -369,6 +374,11 @@ fn main() {
         };
         if show_plan {
             print_plan(&board);
+            continue;
+        }
+        if yass_deadsets {
+            println!("; level {n} ({})", lvl.name);
+            print!("{}", yassdeadsets::dump(&board));
             continue;
         }
         if yass_order {
