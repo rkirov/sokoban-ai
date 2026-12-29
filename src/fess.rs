@@ -35,6 +35,7 @@
 use crate::corral::{CorralAnalyzer, CorralResult};
 use crate::deadlock::FreezeChecker;
 use crate::hotspots::Hotspots;
+use crate::meeting::Side;
 use crate::level::{Board, INF, NONE};
 use crate::macros::{Macro, MacroGen, Regions};
 use crate::matching::Matcher;
@@ -47,7 +48,7 @@ use std::collections::BinaryHeap;
 use std::time::Instant;
 
 /// Feature cell: (packed boxes, free-space regions).
-type Cell = (u32, u32);
+pub type Cell = (u32, u32);
 
 /// Lexicographic feature order: more packed boxes, then fewer regions.
 fn better(a: Cell, b: Cell) -> bool {
@@ -216,6 +217,9 @@ pub fn solve(board: &Board, opts: &Options) -> Outcome {
                             rotation.len()
                         );
                     }
+                    if let Some(m) = &opts.meeting {
+                        m.hand_in(Side::Forward, |node| reconstruct(board, &arena, node, &mut macro_gen));
+                    }
                     return Outcome::Exhausted { stats };
                 }
                 // Cyclic scan: one move from the next active cell.
@@ -322,6 +326,7 @@ pub fn solve(board: &Board, opts: &Options) -> Outcome {
                 best_cell = cell;
             }
             let node_idx = arena.len() as u32;
+            opts.post(&boxes, norm, Side::Forward, node_idx);
             arena.push(Node { boxes, player, parent: entry.parent, box_idx: entry.box_idx, to: entry.to, weight, cell, line: entry.line });
             stats.expanded += 1;
             let node = &arena[node_idx as usize];
@@ -452,19 +457,19 @@ fn flood(board: &Board, box_at: &[bool], player: u16, reach: &mut [u32], stamp: 
 }
 
 /// Labels the connected regions of free (non-box) squares.
-struct RegionCounter {
+pub struct RegionCounter {
     /// Region id per free square (u32::MAX on boxes), from the last `label`.
     label: Vec<u32>,
     stack: Vec<u16>,
 }
 
 impl RegionCounter {
-    fn new(board: &Board) -> Self {
+    pub fn new(board: &Board) -> Self {
         RegionCounter { label: vec![u32::MAX; board.num_squares], stack: Vec::new() }
     }
 
     /// Label every free square's region; returns the number of regions.
-    fn label(&mut self, board: &Board, box_at: &[bool]) -> u32 {
+    pub fn label(&mut self, board: &Board, box_at: &[bool]) -> u32 {
         self.label.iter_mut().for_each(|l| *l = u32::MAX);
         let mut regions = 0;
         for start in 0..board.num_squares {

@@ -21,6 +21,7 @@ use crate::deadsets::{DeadSetTables, Direction};
 use crate::level::{Board, INF, NONE, OPP};
 use crate::solver::{Options, Outcome, Stats};
 use crate::yasscorral::YassCorral;
+use crate::yassdeadsets::DeadSets;
 use crate::yassorder::OrderEntry;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
@@ -222,6 +223,7 @@ struct Search<'a> {
     freeze: FreezeChecker,
     dead_sets: DeadSetTables,
     corral: YassCorral,
+    dead_sets_yass: DeadSets,
     /// Dead corrals learned so far, as (boxes, the player's region with
     /// only those boxes on the board, a square inside the corral), indexed
     /// by box square; and the proofs tried, by (boxes, player region).
@@ -231,6 +233,8 @@ struct Search<'a> {
     start: Instant,
     opts: &'a Options,
     solved: Option<u32>,
+    /// A limit was hit or another thread solved the level: unwind.
+    aborted: bool,
 }
 
 impl<'a> Search<'a> {
@@ -300,7 +304,9 @@ impl<'a> Search<'a> {
     /// Expand node `idx`: generate its pushes; dive into a child that is no
     /// worse than this node and the best open entry, queue the others.
     fn expand(&mut self, idx: u32, depth: usize) {
-        if self.solved.is_some() || (self.nodes.len() % 1024 == 0 && self.out_of_time()) {
+        // Sticky, so that every level of a dive unwinds once time is up.
+        self.aborted = self.aborted || self.out_of_time();
+        if self.solved.is_some() || self.aborted {
             return;
         }
         let board = self.board;
@@ -363,7 +369,7 @@ impl<'a> Search<'a> {
                 }
                 box_at[to as usize] = false;
                 box_at[b as usize] = true;
-                if self.solved.is_some() {
+                if self.solved.is_some() || self.aborted {
                     return;
                 }
             }
@@ -399,6 +405,18 @@ impl<'a> Search<'a> {
         let (creach, cnorm) = flood(board, box_at, from);
         if self.matches_pattern(to, box_at, &creach, from) {
             return;
+        }
+        // YASS's precalculated deadlock sets: does the push overflow one?
+        // (They describe the level after its forced opening pushes.)
+        if g as usize >= self.dead_sets_yass.forced_pushes {
+            box_at[to as usize] = false;
+            box_at[from as usize] = true;
+            let over = self.dead_sets_yass.push_overflows(board, box_at, &creach, from, to, d).is_some();
+            box_at[from as usize] = false;
+            box_at[to as usize] = true;
+            if over {
+                return;
+            }
         }
         let mut sorted = child.clone();
         sorted.sort_unstable();
@@ -724,8 +742,12 @@ fn aware_distances(neighbors: &[[u16; 4]], target: u16) -> Vec<u32> {
 pub fn solve(board: &Board, opts: &Options) -> Outcome {
     let start = Instant::now();
     let exhausted = |start: Instant| Outcome::Exhausted { stats: Stats { time: start.elapsed(), ..Stats::default() } };
-    // Where YASS uses no packing order (few connected goals), step aside.
-    let Some(order) = crate::yassorder::compute(board, opts.time_limit) else { return exhausted(start) };
+    // Setup gets a fifth of the time for each of its two slow steps. Where
+    // YASS finds no order (or uses none), follow our relaxed plan instead.
+    let setup = opts.time_limit / 5;
+    let order = crate::yassorder::compute(board, setup)
+        .or_else(|| crate::retro::RelaxedPlan::compute(board, 20_000).map(|plan| plan.order()));
+    let Some(order) = order else { return exhausted(start) };
     let ph = Phases::new(board, &order);
     let mut s = Search {
         board,
@@ -740,12 +762,14 @@ pub fn solve(board: &Board, opts: &Options) -> Outcome {
         freeze: FreezeChecker::new(board),
         dead_sets: DeadSetTables::new(board, Direction::Forward),
         corral: YassCorral::new(board),
+        dead_sets_yass: DeadSets::new(board, setup),
         patterns: Vec::new(),
         patterns_at: vec![Vec::new(); board.num_squares],
         proved: FxHashMap::default(),
         start,
         opts,
         solved: None,
+        aborted: false,
     };
     let mut box_at = vec![false; board.num_squares];
     for &b in &board.start_boxes {

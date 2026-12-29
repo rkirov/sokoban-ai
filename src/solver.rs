@@ -11,6 +11,8 @@
 //! minimal g, so pop-time dedup preserves optimality in OptimalPushes mode.
 
 use crate::growcorral::GrowCorral;
+use crate::fess::{Cell, RegionCounter};
+use crate::meeting::{Meeting, Side};
 use crate::corral::{CorralAnalyzer, CorralResult};
 use crate::deadlock::FreezeChecker;
 use crate::level::{Board, NONE};
@@ -42,6 +44,12 @@ pub struct Options {
     /// Backward search: generate macro pulls (one box, any distance)
     /// instead of single pulls.
     pub macro_pulls: bool,
+    /// Backward search: one queue per feature cell instead of a single one
+    /// (see CellQueues).
+    pub cells: bool,
+    /// Where FESS and the backward searches of one race look for a common
+    /// position.
+    pub meeting: Option<Arc<Meeting>>,
 }
 
 impl Default for Options {
@@ -53,6 +61,8 @@ impl Default for Options {
             corral: true,
             stop: Arc::new(AtomicBool::new(false)),
             macro_pulls: false,
+            cells: false,
+            meeting: None,
         }
     }
 }
@@ -60,6 +70,13 @@ impl Default for Options {
 impl Options {
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Post an expanded position; if it completes a solution, stop the race.
+    pub fn post(&self, boxes: &[u16], region: u16, side: Side, node: u32) {
+        if self.meeting.as_ref().is_some_and(|m| m.post(boxes, region, side, node)) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -105,6 +122,39 @@ struct Node {
 // replacement is the gate-push rule, level.rs `forced_pushes`.
 
 const NO_PARENT: u32 = u32::MAX;
+
+/// One queue per feature cell, served in turn. Why: a greedy search orders
+/// positions by an estimate that stops improving on a plateau, and then all
+/// its effort goes there. Cells (here: boxes home, free regions) keep the
+/// other kinds of position moving, as in FESS (fess.rs).
+struct CellQueues<T> {
+    index: FxHashMap<Cell, usize>,
+    queues: Vec<(Cell, BucketQueue<T>)>,
+    cursor: usize,
+}
+
+impl<T> CellQueues<T> {
+    fn new() -> Self {
+        CellQueues { index: FxHashMap::default(), queues: Vec::new(), cursor: 0 }
+    }
+
+    fn push(&mut self, cell: Cell, f: u64, h: u32, entry: T) {
+        let i = *self.index.entry(cell).or_insert_with(|| {
+            self.queues.push((cell, BucketQueue::new()));
+            self.queues.len() - 1
+        });
+        self.queues[i].1.push(f, h, entry);
+    }
+
+    /// The best entry of the next cell that has one.
+    fn pop(&mut self) -> Option<(Cell, u32, T)> {
+        let n = self.queues.len();
+        let i = (0..n).map(|k| (self.cursor + k) % n).find(|&i| self.queues[i].1.len > 0)?;
+        self.cursor = i + 1;
+        let (cell, queue) = &mut self.queues[i];
+        queue.pop().map(|(h, entry)| (*cell, h, entry))
+    }
+}
 
 enum Candidates {
     All,
@@ -510,7 +560,7 @@ pub fn solve_backward(board: &Board, opts: &Options) -> Outcome {
 
     let mut arena: Vec<Node> = Vec::new();
     let mut tt: FxHashMap<(Box<[u16]>, u16), u32> = FxHashMap::default();
-    let mut open = BucketQueue::new();
+    let mut open = CellQueues::new();
     let mut matcher = Matcher::new();
 
     let mut box_at = vec![false; board.num_squares];
@@ -573,7 +623,7 @@ pub fn solve_backward(board: &Board, opts: &Options) -> Outcome {
                 }
             }
             // Root entries carry the region's seed player square in box_from.
-            open.push(f_of(0, root_h), root_h, (NO_PARENT, sq, 0, 0));
+            open.push((0, 0), f_of(0, root_h), root_h, (NO_PARENT, sq, 0, 0));
         }
         for &b in goal_boxes.iter() {
             box_at[b as usize] = false;
@@ -584,13 +634,22 @@ pub fn solve_backward(board: &Board, opts: &Options) -> Outcome {
     let mut state_v: Vec<i64> = Vec::new();
     let mut state_p: Vec<u16> = Vec::new();
     let mut macro_gen = crate::macros::MacroGen::new(board);
+    let mut regions = RegionCounter::new(board);
+    let side = match (opts.macro_pulls, opts.cells) {
+        (true, _) => Side::BackwardMacro,
+        (false, true) => Side::BackwardCells,
+        (false, false) => Side::BackwardUnit,
+    };
     let mut moves = Vec::new();
     let mut pops = 0u64;
-    while let Some((h, (parent, box_from, to, player_after))) = open.pop() {
+    while let Some((cell, h, (parent, box_from, to, player_after))) = open.pop() {
         pops += 1;
         if stats.expanded >= opts.max_nodes
             || (pops % 512 == 0 && (start_time.elapsed() > opts.time_limit || opts.stopped()))
         {
+            if let Some(m) = &opts.meeting {
+                m.hand_in(side, |node| backward_pushes(board, &arena, node));
+            }
             stats.time = start_time.elapsed();
             return Outcome::Exhausted { stats };
         }
@@ -674,7 +733,7 @@ pub fn solve_backward(board: &Board, opts: &Options) -> Outcome {
         };
         let h_exact = exact as u32;
         if h_exact > h {
-            open.push(f_of(g, h_exact), h_exact, (parent, box_from, to, player_after));
+            open.push(cell, f_of(g, h_exact), h_exact, (parent, box_from, to, player_after));
             stats.requeued += 1;
             continue;
         }
@@ -691,6 +750,7 @@ pub fn solve_backward(board: &Board, opts: &Options) -> Outcome {
             pull_to: to,
         });
         stats.expanded += 1;
+        opts.post(&sorted, norm, side, node_idx);
         // Solved matching state per stored node, for its children's warm start.
         matcher.save(&mut state_v, &mut state_p);
 
@@ -705,6 +765,13 @@ pub fn solve_backward(board: &Board, opts: &Options) -> Outcome {
         }
         let node = &arena[node_idx as usize];
         let node_boxes = &node.boxes;
+        // Children are queued under this position's cell.
+        let cell = if opts.cells {
+            let home = node_boxes.iter().filter(|b| board.start_boxes.contains(b)).count();
+            (home as u32, regions.label(board, &box_at))
+        } else {
+            (0, 0)
+        };
 
         if opts.macro_pulls {
             // Macro pulls: one box pulled any number of steps (see macros.rs).
@@ -724,7 +791,7 @@ pub fn solve_backward(board: &Board, opts: &Options) -> Outcome {
                     continue;
                 };
                 stats.generated += 1;
-                open.push(f_of(node.g + 1, h_child as u32), h_child as u32, (node_idx, mv.from, mv.to, mv.player));
+                open.push(cell, f_of(node.g + 1, h_child as u32), h_child as u32, (node_idx, mv.from, mv.to, mv.player));
             }
             continue;
         }
@@ -760,7 +827,7 @@ pub fn solve_backward(board: &Board, opts: &Options) -> Outcome {
                     continue;
                 };
                 stats.generated += 1;
-                open.push(f_of(node.g + 1, h_child as u32), h_child as u32, (node_idx, b, to, beyond));
+                open.push(cell, f_of(node.g + 1, h_child as u32), h_child as u32, (node_idx, b, to, beyond));
             }
         }
     }

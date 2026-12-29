@@ -111,38 +111,13 @@ impl ClusterTable {
         Some(ClusterTable { core, consistent, best: RefCell::new(FxHashMap::default()) })
     }
 
-    /// Size of the largest consistent subset of `mask`: drop boxes one at a
-    /// time (breadth-first over how many are dropped) until consistent.
+    /// Size of the largest consistent subset of `mask`.
     fn packed(&self, mask: u64) -> u32 {
         if mask & self.core != self.core {
             return (mask & self.core).count_ones();
         }
-        if self.consistent.contains(&mask) {
-            return mask.count_ones();
-        }
-        if let Some(&v) = self.best.borrow().get(&mask) {
-            return v;
-        }
-        let mut level = vec![mask];
-        let mut result = 0;
-        'levels: for _ in 0..mask.count_ones() {
-            let mut next = FxHashSet::default();
-            for &m in &level {
-                let mut bits = m;
-                while bits != 0 {
-                    let b = bits & bits.wrapping_neg();
-                    bits &= bits - 1;
-                    next.insert(m & !b);
-                }
-            }
-            if let Some(&m) = next.iter().find(|m| self.consistent.contains(m)) {
-                result = m.count_ones();
-                break 'levels;
-            }
-            level = next.into_iter().collect();
-        }
-        self.best.borrow_mut().insert(mask, result);
-        result
+        let largest = || self.consistent.iter().filter(|&m| m & !mask == 0).map(|m| m.count_ones()).max();
+        *self.best.borrow_mut().entry(mask).or_insert_with(|| largest().unwrap_or(0))
     }
 }
 
@@ -356,6 +331,20 @@ mod tests {
         assert_eq!(p.packed(&[g5]), 0);
         assert_eq!(p.packed(&[g7]), 1);
         assert_eq!(p.packed(&[g7, g6]), 2);
+    }
+
+    /// Every goal but the deepest filled: nothing is packed, and finding that
+    /// out must not take 2^39 steps (it hung FESS on twelve levels).
+    #[test]
+    fn long_corridor_filled_from_the_wrong_end() {
+        let text = format!("{0}\n#@{1}{2}#\n{0}", "#".repeat(83), "$".repeat(40), ".".repeat(40));
+        let (b, p) = plan(&text);
+        assert_eq!(p.table_sizes(), [Some(41)]);
+        let mut goals = b.goals.clone();
+        goals.sort_unstable();
+        assert_eq!(p.packed(&goals), 40);
+        assert_eq!(p.packed(&goals[..39]), 0);
+        assert_eq!(p.packed(&goals[1..]), 39);
     }
 
     #[test]

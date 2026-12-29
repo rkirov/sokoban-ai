@@ -7,6 +7,7 @@ mod hotspots;
 mod level;
 mod macros;
 mod matching;
+mod meeting;
 mod packing;
 mod posearch;
 mod retro;
@@ -25,9 +26,9 @@ use std::time::Duration;
 /// One thread of the racing portfolio. The default portfolio was chosen by
 /// measuring each strategy's unique solves at 10 s/level: optimal A* (also
 /// gives push-optimal answers), FESS (large levels), and greedy backward
-/// search (f = h) twice — over single pulls and over macro pulls — since
-/// cramped goal areas are easy backward and the two move shapes solve
-/// different levels (see EXPERIMENTS.md for the measurements behind each
+/// search (f = h) three times — single pulls from one queue, single pulls
+/// from feature cells, macro pulls from feature cells — since cramped goal
+/// areas are easy backward and the three solve different levels (see EXPERIMENTS.md for the measurements behind each
 /// choice, and for bidirectional and weighted searches that were removed).
 #[derive(Clone, Copy)]
 enum Strategy {
@@ -36,8 +37,13 @@ enum Strategy {
     /// Backward (pull) search from the goal with f = g + w*h (w = 1:
     /// optimal; w = 0: greedy, f = h): cramped goal areas are easy backward.
     Backward(u32),
-    /// Greedy backward search over macro pulls (one box, any distance).
+    /// Greedy backward search over feature cells (see solver::CellQueues).
+    BackwardCells,
+    /// The same over macro pulls (one box, any distance).
     BackwardMacro,
+    /// Optimal A* for at most 2 s, then backward-cells: A* rarely solves a
+    /// level later than that.
+    OptimalThenCells,
     /// Packing-order search (YASS's order and search, posearch.rs).
     PoSearch,
     /// The packing-order search for at most 5 s, then backward-macro: it
@@ -49,7 +55,7 @@ enum Strategy {
 
 impl Strategy {
     const DEFAULT: [Strategy; 4] =
-        [Strategy::Optimal, Strategy::Fess, Strategy::Backward(0), Strategy::PoThenMacro];
+        [Strategy::OptimalThenCells, Strategy::Fess, Strategy::Backward(0), Strategy::PoThenMacro];
 
     fn parse(name: &str) -> Option<Self> {
         Some(match name {
@@ -58,7 +64,9 @@ impl Strategy {
             _ if name.starts_with("backward:") => Strategy::Backward(name["backward:".len()..].parse().ok()?),
             "fess" => Strategy::Fess,
             "backward-greedy" => Strategy::Backward(0),
+            "backward-cells" => Strategy::BackwardCells,
             "backward-macro" => Strategy::BackwardMacro,
+            "optimal+cells" => Strategy::OptimalThenCells,
             "po-search" => Strategy::PoSearch,
             "po+macro" => Strategy::PoThenMacro,
             _ => return None,
@@ -69,7 +77,9 @@ impl Strategy {
         match self {
             Strategy::Optimal => "fwd-optimal",
             Strategy::Backward(0) => "backward-greedy",
+            Strategy::BackwardCells => "backward-cells",
             Strategy::BackwardMacro => "backward-macro",
+            Strategy::OptimalThenCells => "optimal+cells",
             Strategy::PoSearch => "po-search",
             Strategy::PoThenMacro => "po+macro",
             Strategy::Backward(1) => "backward",
@@ -81,26 +91,36 @@ impl Strategy {
     fn run(&self, board: &Board, opts: &Options) -> Outcome {
         match self {
             Strategy::Optimal => solver::solve(board, &Options { mode: Mode::OptimalPushes, ..opts.clone() }),
-            Strategy::BackwardMacro => {
-                solver::solve_backward(board, &Options { mode: Mode::Greedy, macro_pulls: true, ..opts.clone() })
+            Strategy::BackwardCells => {
+                solver::solve_backward(board, &Options { mode: Mode::Greedy, cells: true, ..opts.clone() })
             }
+            Strategy::BackwardMacro => {
+                solver::solve_backward(board, &Options { mode: Mode::Greedy, cells: true, macro_pulls: true, ..opts.clone() })
+            }
+            Strategy::OptimalThenCells => Strategy::Optimal.run_then(2, Strategy::BackwardCells, board, opts),
             Strategy::Backward(w) => {
                 let mode = match w { 0 => Mode::Greedy, 1 => Mode::OptimalPushes, _ => Mode::Weighted(*w) };
                 solver::solve_backward(board, &Options { mode, ..opts.clone() })
             }
             Strategy::Fess => fess::solve(board, opts),
             Strategy::PoSearch => posearch::solve(board, opts),
-            Strategy::PoThenMacro => {
-                let start = std::time::Instant::now();
-                let slice = opts.time_limit.min(std::time::Duration::from_secs(5));
-                let first = posearch::solve(board, &Options { time_limit: slice, ..opts.clone() });
-                if matches!(first, Outcome::Solved { .. }) || opts.stopped() {
-                    return first;
-                }
-                let rest = opts.time_limit.saturating_sub(start.elapsed());
-                Strategy::BackwardMacro.run(board, &Options { time_limit: rest, ..opts.clone() })
-            }
+            Strategy::PoThenMacro => Strategy::PoSearch.run_then(5, Strategy::BackwardMacro, board, opts),
         }
+    }
+
+    /// Run this strategy for at most `secs`, then `second` for the rest.
+    fn run_then(&self, secs: u64, second: Strategy, board: &Board, opts: &Options) -> Outcome {
+        let start = std::time::Instant::now();
+        let slice = opts.time_limit.min(Duration::from_secs(secs));
+        let first = self.run(board, &Options { time_limit: slice, ..opts.clone() });
+        if !matches!(first, Outcome::Exhausted { .. }) || opts.stopped() {
+            return first;
+        }
+        let used = start.elapsed();
+        let mut outcome = second.run(board, &Options { time_limit: opts.time_limit.saturating_sub(used), ..opts.clone() });
+        let (Outcome::Solved { stats, .. } | Outcome::Unsolvable { stats } | Outcome::Exhausted { stats }) = &mut outcome;
+        stats.time += used;
+        outcome
     }
 }
 
@@ -118,6 +138,9 @@ impl Strategy {
 /// a soundness bug and is reported loudly.
 fn solve_auto(board: &Board, base: &Options, strategies: &[Strategy]) -> (Outcome, &'static str) {
     use std::sync::atomic::Ordering;
+    let meeting = std::sync::Arc::new(meeting::Meeting::default());
+    let base = &Options { meeting: Some(meeting.clone()), ..base.clone() };
+    let started = std::time::Instant::now();
     let outcomes: Vec<Outcome> = std::thread::scope(|s| {
         let threads: Vec<_> = strategies
             .iter()
@@ -144,6 +167,16 @@ fn solve_auto(board: &Board, base: &Options, strategies: &[Strategy]) -> (Outcom
                     board.name
                 );
             }
+        }
+    }
+    if !outcomes.iter().any(|o| matches!(o, Outcome::Solved { .. })) {
+        // (The replay check only guards against a hash collision.)
+        if let Some(pushes) = meeting.solution().filter(|p| verify::pushes_to_moves(board, p).is_some()) {
+            let expanded = outcomes.iter().map(|o| match o {
+                Outcome::Solved { stats, .. } | Outcome::Unsolvable { stats } | Outcome::Exhausted { stats } => stats.expanded,
+            });
+            let stats = solver::Stats { expanded: expanded.sum(), time: started.elapsed(), ..Default::default() };
+            return (Outcome::Solved { pushes, stats }, "meeting");
         }
     }
     let rank = |o: &Outcome| match o {
@@ -258,10 +291,10 @@ fn main() {
     if args.is_empty() {
         eprintln!(
             "usage: sokoban-solver <levels.txt> [--level N] [--time-limit SECS]\n\
-             \x20 [--portfolio optimal,backward,backward:W,backward-greedy,backward-macro,fess]   (default: optimal,fess,backward-greedy,backward-macro)\n\
+             \x20 [--portfolio optimal,backward,backward:W,backward-greedy,backward-cells,backward-macro,fess,po-search]   (default: optimal+cells,fess,backward-greedy,po+macro)\n\
              \x20 [--mode auto|optimal|greedy|weighted:W|backward|fess]\n\
              \x20 [--memory-limit GB]   (default: half of RAM)  [--max-nodes N] [--no-corral]\n\
-             \x20 [--solutions FILE] [--quiet] [--show-plan] [--yass-order] [--yass-deadsets]"
+             \x20 [--solutions FILE] [--quiet] [--show-plan] [--yass-order]"
         );
         std::process::exit(2);
     }
@@ -276,7 +309,6 @@ fn main() {
     let mut fess_mode = false;
     let mut show_plan = false;
     let mut yass_order = false;
-    let mut yass_deadsets = false;
     let mut portfolio: Vec<Strategy> = Strategy::DEFAULT.to_vec();
     let mut memory_limit = default_memory_limit();
 
@@ -327,9 +359,6 @@ fn main() {
             "--show-plan" => show_plan = true,
             // Print YASS's packing order (yassorder.rs) as "x y phase parking home".
             "--yass-order" => yass_order = true,
-            // Print YASS's precalculated deadlock sets (yassdeadsets.rs) in the
-            // instrumented YASS's dump format (YASS square numbers).
-            "--yass-deadsets" => yass_deadsets = true,
             "--portfolio" => {
                 let list = it.next().expect("--portfolio a,b,...");
                 portfolio = list
@@ -342,7 +371,9 @@ fn main() {
         }
     }
     let file = file.expect("level file required");
-    let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("cannot read {file}: {e}"));
+    // Old level packs are not always UTF-8; only their titles are affected.
+    let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("cannot read {file}: {e}"));
+    let text = String::from_utf8_lossy(&bytes);
     let levels = level::parse_collection(&text);
     if levels.is_empty() {
         eprintln!("no levels found in {file}");
@@ -374,11 +405,6 @@ fn main() {
         };
         if show_plan {
             print_plan(&board);
-            continue;
-        }
-        if yass_deadsets {
-            println!("; level {n} ({})", lvl.name);
-            print!("{}", yassdeadsets::dump(&board));
             continue;
         }
         if yass_order {

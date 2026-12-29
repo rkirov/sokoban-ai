@@ -52,6 +52,17 @@ struct Node {
 const NO_PARENT: u32 = u32::MAX;
 
 impl RelaxedPlan {
+    /// The plan as a packing order (see yassorder.rs): one phase per step,
+    /// counting down. A step whose box moves on later is a parking target.
+    pub fn order(&self) -> Vec<crate::yassorder::OrderEntry> {
+        let phase = |i: usize| (self.steps.len() - i) as u16;
+        let moves_on = |i: usize| (i + 1..self.steps.len()).find(|&j| self.steps[j].from == Some(self.steps[i].to));
+        (0..self.steps.len()).map(|i| {
+            let on = moves_on(i);
+            (self.steps[i].to, phase(i), on.is_some(), on.map_or(0, phase))
+        }).collect()
+    }
+
     /// Search the relaxed backward problem with a node budget. None if no
     /// complete plan was found.
     pub fn compute(board: &Board, max_nodes: usize) -> Option<Self> {

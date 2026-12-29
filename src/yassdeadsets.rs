@@ -1,7 +1,11 @@
-//! YASS's precalculated deadlock sets, re-derived from YASS 2.153
-//! (`CalculateDeadlockSets` with `Position = nil`, its pattern generators,
-//! the candidate validation search and `IsALegalPush`'s set logic), and
-//! diff-tested set for set against an instrumented YASS build.
+//! Precalculated deadlock sets, re-derived from YASS 2.153
+//! (`CalculateDeadlockSets` with `Position = nil`, its candidate validation
+//! search and `IsALegalPush`'s set logic).
+//!
+//! YASS has 13 pattern generators; this keeps the three that solve levels
+//! (see EXPERIMENTS.md). The others are mostly two- and three-box shapes,
+//! which deadsets.rs already covers exactly. (The full port, diff-tested set
+//! for set against YASS, is commit c596f50.)
 //!
 //! # What a deadlock set is
 //!
@@ -27,41 +31,14 @@
 //!
 //! # The kinds of sets, and why they are deadlocks
 //!
-//! * **Closed edge with goals.** Between two corners runs a line of floors
-//!   with a wall along one side of every square: a box on it can only move
-//!   along the line, so it never leaves. If the line holds g goals, it can
-//!   take at most g boxes (`limit = g`). Two such edges meeting at a goal
-//!   corner are also merged into one set (they share the corner).
-//! * **2 boxes against a wall (4-block/B), 3-block, blocked tunnel,
-//!   double-L.** Small fixed shapes where boxes block each other: two boxes
-//!   side by side that cannot move sideways freeze each other; three boxes
-//!   around a corner square, two boxes at a tunnel mouth, the four boxes
-//!   around an empty square ("double-L") make a 2x2 block or a fenced room
-//!   the player cannot enter. They are *candidates*: each is validated by
-//!   the search below before it becomes a set (unless all its squares are
-//!   goals, a filled pattern of goals is not dead).
-//! * **Gates and one-way tunnels.** A gate square splits the board in two.
-//!   A box pushed onto it (direction d) with a second box just beyond it
-//!   cannot be separated: the player stays on the near side, the gate box
-//!   can only be pushed into the second box, and nobody reaches the far
-//!   side to move that one. If the squares beyond the gate are a goal-less
-//!   dead-end tunnel, the gate box alone is enough (it can only go deeper).
-//!   Valid only with the player on the near side, which the push direction
-//!   d proves (`DIR` flags); variants with the boxes one square further in,
-//!   or with a third box beside the gate, follow the same argument. Also a
-//!   box next to a square whose two sides are dead floors: two boxes there
-//!   cannot be separated.
+//! * **Double-L.** The (up to) four boxes around an empty square, or two of
+//!   them and the diagonal squares, make a fenced room the player cannot
+//!   enter. Each is a *candidate*, validated by the search below.
 //! * **Fenced-in areas (corrals).** Boxes enclosing a room. Generated from
-//!   every set with a center (double-L, blocked tunnel, ...) by repeatedly
-//!   taking a fence box with a single open side, moving it outwards into
-//!   that side (the floor it stood on joins the room) and fencing in any
-//!   new opening with more boxes or floors (`try_floor`/`try_box`). Each
+//!   every double-L by repeatedly taking a fence box with a single open
+//!   side, moving it outwards into that side (the floor it stood on joins
+//!   the room) and fencing in any new opening with more boxes or floors (`try_floor`/`try_box`). Each
 //!   candidate is validated by search.
-//! * **Closed-edge fences, diagonal fences, semi-closed lines, the start
-//!   position's own fence.** More fence seeds: boxes along the lines next to
-//!   a closed edge (the edge squares become the room), a diagonal row of
-//!   corners, a wall line with one-square gaps, and the boxes around the
-//!   player in the start position.
 //! * **Controller/freeze pairs (frozen goals).** A box on a corner goal
 //!   (or boxes on goal pairs, 2x2 goal blocks) can never move again: it
 //!   freezes, a new wall. That changes the board: some goals may become
@@ -78,8 +55,6 @@
 //! * **Frozen goals plus a dead square.** With the goals of a freezing set
 //!   filled, a square that can no longer reach any goal must stay empty:
 //!   the goals plus that square hold at most `goals` boxes.
-//! * **Overflow areas.** Squares from which some goals are unreachable form
-//!   a set that can hold at most `goals - unreachable goals` boxes.
 //!
 //! The validation search (`check_candidate`) puts only the candidate's
 //! boxes on the board and tries to break the pattern: from every player
@@ -117,19 +92,13 @@ fn opp(d: usize) -> usize {
 /// Set flags, numbered like YASS's `TDeadlockSetFlag` (bit = ordinal).
 pub mod flag {
     pub const CONTROLLER: u32 = 1 << 0;
-    pub const DIAGONAL_CENTER: u32 = 1 << 1;
     pub const FREEZE: u32 = 1 << 2;
     pub const DISCONNECTED_INNER_FLOORS: u32 = 1 << 3;
-    pub const FAKED_FREEZING_SQUARES: u32 = 1 << 4;
-    pub const ONLY_LISTED_FLOORS: u32 = 1 << 5;
     pub const UNSPECIFIED_INNER_FLOORS: u32 = 1 << 6;
-    pub const IS_A_DEADLOCK: u32 = 1 << 7;
-    pub const NO_PROGRESS_CANDIDATE: u32 = 1 << 10;
     pub const OVERFLOW_SET: u32 = 1 << 12;
     pub const ONLY_LISTED_OUTSIDE_AREAS: u32 = 1 << 13;
     pub const PLAYER_INSIDE: u32 = 1 << 15;
     pub const PLAYER_OUTSIDE: u32 = 1 << 16;
-    pub const PLAYER_OUTSIDE_FREEZE: u32 = 1 << 17;
     pub const TEST_FREEZING_SQUARE: u32 = 1 << 18;
     /// The last push direction (YASS's up, left, down, right) proves the
     /// player is outside.
@@ -161,7 +130,6 @@ const LIGHT: u8 = 2;
 const DARK: u8 = 3;
 
 /// One precalculated set, in our square indices.
-#[allow(dead_code)] // the search wires these in separately
 #[derive(Clone, Debug)]
 pub struct DeadSet {
     pub squares: Vec<u16>,
@@ -200,7 +168,6 @@ struct SetRec {
     flags: u32,
     floor_count: i64,
     hash: i64,
-    seq: usize,
     count: usize,
     sof: usize,
     sofs: Vec<usize>,
@@ -234,20 +201,10 @@ struct Hist {
     on_board: i64,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Corner {
-    sq: usize,
-    edge: [i64; 4],
-    /// Bits: top-left, top-right, bottom-left, bottom-right.
-    types: u8,
-}
-
 pub(crate) struct Y {
     stride: usize,
     /// YASS's BoardSize; arrays hold n + 1 cells.
     n: usize,
-    width: usize,
-    height: usize,
     off: [isize; 4],
     wall: Vec<bool>,
     floor: Vec<bool>,
@@ -271,11 +228,9 @@ pub(crate) struct Y {
     hash: i64,
     sq_hash: Vec<i64>,
     off_goal: i64,
-    target_dist: Vec<Vec<u32>>,
     // The deadlock sets, 1-based (index 0 is a dummy).
     sets: Vec<SetRec>,
     square_sets: Vec<Vec<usize>>,
-    seq_no: usize,
     pairs_enabled: bool,
     cand: Cand,
     reach: Vec<Reach>,
@@ -290,11 +245,8 @@ pub(crate) struct Y {
     frontier: Vec<usize>,
     on_board: i64,
     game_player: usize,
-    corners: Vec<Corner>,
     freeze_memo: Vec<u64>,
     freeze_stamp: u64,
-    /// Commit-time dumps ("DS C ..." lines) for diff-testing.
-    pub(crate) log: Vec<String>,
     started: Instant,
     limit: Duration,
 }
@@ -385,8 +337,6 @@ impl Y {
         let mut y = Y {
             stride,
             n,
-            width: board.width,
-            height: board.height,
             off,
             wall,
             floor,
@@ -406,10 +356,8 @@ impl Y {
             hash: 0,
             sq_hash,
             off_goal: 0,
-            target_dist: yo.target_dist[..yo.goal_count].to_vec(),
-            sets: vec![SetRec { capacity: 0, center: 0, flags: 0, floor_count: 0, hash: 0, seq: 0, count: 0, sof: 0, sofs: vec![] }],
+            sets: vec![SetRec { capacity: 0, center: 0, flags: 0, floor_count: 0, hash: 0, count: 0, sof: 0, sofs: vec![] }],
             square_sets: vec![Vec::new(); n + 1],
-            seq_no: 0,
             pairs_enabled: false,
             cand: Cand {
                 boxes: vec![],
@@ -437,10 +385,8 @@ impl Y {
             frontier: vec![],
             on_board: 0,
             game_player: 0,
-            corners: vec![],
             freeze_memo: vec![0; n + 1],
             freeze_stamp: 0,
-            log: vec![],
             started: Instant::now(),
             limit,
         };
@@ -582,18 +528,6 @@ impl Y {
         self.square_sets[sq].contains(&set)
     }
 
-    /// `PreviousFreezeDeadlockSetWithNoFakedFreezingSquares`.
-    fn previous_real_freeze_set_full(&self, s: usize) -> bool {
-        let mut r = s;
-        while r > 0 && (self.sets[r].flags & FREEZE == 0 || self.sets[r].flags & FAKED_FREEZING_SQUARES != 0) {
-            r -= 1;
-        }
-        if r == 0 {
-            return true; // YASS fakes an overflowing set (capacity -1)
-        }
-        self.sets[r].capacity < 0
-    }
-
     /// `IsALegalPush`'s deadlock-set and 4-block tests for pushing box `b`
     /// in direction `d`. With `idx`, sets needing the player's position are
     /// checked too (reach slot `idx` holds the position after the push).
@@ -620,10 +554,7 @@ impl Y {
             if f & FREEZE == 0 {
                 overflowing.push(s);
             } else if self.pairs_enabled && self.freeze_set_triggers(s, from, to, true) {
-                if f & PLAYER_OUTSIDE_FREEZE == 0 {
-                    return false;
-                }
-                overflowing.push(s);
+                return false;
             }
         }
         let mut result = true;
@@ -652,7 +583,7 @@ impl Y {
                 for &s in &overflowing {
                     let sq = self.sets[s].center;
                     let f = self.sets[s].flags;
-                    if (sq != 0 && !self.reached(idx, sq) && f & (PLAYER_OUTSIDE | CONTROLLER | FREEZE) == PLAYER_OUTSIDE) || f & PLAYER_OUTSIDE_FREEZE != 0 {
+                    if sq != 0 && !self.reached(idx, sq) && f & (PLAYER_OUTSIDE | CONTROLLER | FREEZE) == PLAYER_OUTSIDE {
                         if !self.reached(idx, self.sets[s].sof) {
                             if f & (DISCONNECTED_INNER_FLOORS | UNSPECIFIED_INNER_FLOORS | ONLY_LISTED_OUTSIDE_AREAS) == 0 && !self.wall[sq] && !self.boxes[sq] {
                                 if inner == 0 || !self.reached(R_DO_PUSH, sq) {
@@ -675,9 +606,7 @@ impl Y {
                                 }
                             }
                         } else {
-                            if f & PLAYER_OUTSIDE_FREEZE == 0 {
-                                self.sets[s].sof = from;
-                            }
+                            self.sets[s].sof = from;
                             result = false;
                             break;
                         }
@@ -709,7 +638,6 @@ impl Y {
         };
         ctl_ok
             && (f & TEST_FREEZING_SQUARE == 0 || self.is_freezing_move(if before_push { from } else { 0 }, to, true))
-            && (f & FAKED_FREEZING_SQUARES == 0 || self.previous_real_freeze_set_full(s))
     }
 
     /// `DoPush`: moves the box and updates capacities; returns false when a
@@ -771,24 +699,7 @@ impl Y {
                     }
                 }
             } else if f & FREEZE != 0 && self.pairs_enabled && self.freeze_set_triggers(s, from, to, false) {
-                if f & PLAYER_OUTSIDE_FREEZE == 0 {
-                    result = false;
-                } else if let Some(idx) = idx {
-                    if !self.reach[idx].calculated {
-                        self.calc(idx);
-                    }
-                    if !self.reached(idx, self.sets[s].sof) {
-                        for k2 in 0..self.sets[s].sofs.len() {
-                            if self.reached(idx, self.sets[s].sofs[k2]) {
-                                result = false;
-                                self.sets[s].sof = from;
-                                break;
-                            }
-                        }
-                    } else {
-                        result = false;
-                    }
-                }
+                result = false;
             }
         }
         result
@@ -1016,7 +927,7 @@ impl Y {
         }
     }
 
-    fn visit_floor(&mut self, sq: usize, flood: bool) {
+    fn visit_floor(&mut self, sq: usize) {
         let mut stack = vec![sq];
         while let Some(c) = stack.pop() {
             if self.cand.colors[c] != WHITE {
@@ -1030,10 +941,8 @@ impl Y {
             if self.player_bit == c && c != 0 {
                 self.cand.flags |= PLAYER_INSIDE;
             }
-            if flood {
-                for d in (0..4).rev() {
-                    stack.push(self.nb(c, d));
-                }
+            for d in (0..4).rev() {
+                stack.push(self.nb(c, d));
             }
         }
     }
@@ -1062,48 +971,18 @@ impl Y {
             }
         }
         let at_goals = self.cand.goal_count;
-        let flood = self.cand.flags & ONLY_LISTED_FLOORS == 0;
-        self.visit_floor(self.cand.center, flood);
+        self.visit_floor(self.cand.center);
         let center_room = self.cand.painted;
         for i in 0..self.cand.floors.len() {
             let f = self.cand.floors[i];
-            self.visit_floor(f, flood);
-        }
-        if self.cand.flags & DIAGONAL_CENTER != 0 {
-            let c = self.cand.center;
-            let col = &self.cand.colors;
-            let w = self.stride;
-            let step = if col[c - 1] == BLACK {
-                if col[c + 1] != BLACK {
-                    if col[c + w] == BLACK {
-                        w + 1
-                    } else {
-                        w - 1
-                    }
-                } else {
-                    0
-                }
-            } else if col[c + 1] == BLACK {
-                if col[c + w] == BLACK {
-                    w - 1
-                } else {
-                    w + 1
-                }
-            } else {
-                0
-            };
-            let mut sq = c + step;
-            while self.cand.colors[sq] == WHITE {
-                self.visit_floor(sq, true);
-                sq += step;
-            }
+            self.visit_floor(f);
         }
         self.cand.flags &= !(DISCONNECTED_INNER_FLOORS | UNSPECIFIED_INNER_FLOORS);
         if self.cand.center != 0 && center_room != self.cand.painted {
             self.cand.flags |= DISCONNECTED_INNER_FLOORS;
         }
         let nboxes = self.cand.boxes.len() as i64;
-        if self.cand.flags & (CONTROLLER | FREEZE | IS_A_DEADLOCK | NO_PROGRESS_CANDIDATE) != 0 {
+        if self.cand.flags & (CONTROLLER | FREEZE) != 0 {
             true
         } else if self.cand.painted + nboxes < self.floor_count {
             if at_goals < nboxes {
@@ -1678,6 +1557,10 @@ impl Y {
 // ---- Committing and expanding sets ---------------------------------------
 
 impl Y {
+    fn out_of_time(&self) -> bool {
+        self.started.elapsed() > self.limit
+    }
+
     fn box_limit(&self) -> usize {
         self.box_count.min(BOX_LIMIT)
     }
@@ -1690,7 +1573,7 @@ impl Y {
         let mut result = !self.cand.boxes.is_empty()
             && self.cand.boxes.len() <= self.cand.max_box
             && self.cand.goal_count <= self.box_count as i64
-            && self.started.elapsed() <= self.limit;
+            && !self.out_of_time();
         let overflow = self.sets.len() - 1 >= MAX_DEADLOCK_SETS;
         if result && overflow {
             result = false;
@@ -1720,7 +1603,6 @@ impl Y {
         result = !violates || accept_pseudo_legal;
         let mut new_no = 0i64;
         if result {
-            self.seq_no += 1;
             let c = &self.cand;
             let sofs = if c.sofs_count > 0 { c.sofs[..c.sofs_count as usize].to_vec() } else { vec![] };
             self.sets.push(SetRec {
@@ -1729,7 +1611,6 @@ impl Y {
                 flags: c.flags,
                 floor_count: c.painted,
                 hash: hash_key,
-                seq: self.seq_no,
                 count: c.boxes.len(),
                 sof: c.sof as usize,
                 sofs,
@@ -1739,8 +1620,6 @@ impl Y {
                 let sq = self.cand.boxes[i];
                 self.square_sets[sq].push(new_no as usize);
             }
-            let line = self.dump_set(new_no as usize, 'C');
-            self.log.push(line);
         }
         if (expand || (!result && search)) && self.cand.max_box <= self.box_count && !overflow {
             let count = self.cand.boxes.len();
@@ -1755,9 +1634,6 @@ impl Y {
     /// the center) one square outwards into its single open side and
     /// fences in the new opening; commits what results.
     fn expand(&mut self, index: usize, expand_set: bool, accept: bool, parent: &mut i64) -> bool {
-        if self.cand.flags & NO_PROGRESS_CANDIDATE != 0 {
-            return false;
-        }
         let mut result = self.cand.center != 0 && self.cand.boxes.len() <= self.cand.max_box;
         if !result {
             return false;
@@ -1772,7 +1648,7 @@ impl Y {
         }
         self.cand.colors[sq] = WHITE;
         let saved = self.save_cand();
-        self.cand.flags = saved.5 & (DIAGONAL_CENTER | PLAYER_INSIDE | DISCONNECTED_INNER_FLOORS | UNSPECIFIED_INNER_FLOORS);
+        self.cand.flags = saved.5 & (PLAYER_INSIDE | DISCONNECTED_INNER_FLOORS | UNSPECIFIED_INNER_FLOORS);
         if index > 0 {
             if !self.boxes[sq] {
                 self.cand.capacity -= 1;
@@ -1853,34 +1729,10 @@ impl Y {
         }
         r
     }
-
-    fn dump_set(&self, s: usize, tag: char) -> String {
-        let set = &self.sets[s];
-        let mut line = format!("DS {} {} {} {} F", tag, set.seq, set.capacity, set.center);
-        for bit in 0..32 {
-            if set.flags & (1 << bit) != 0 {
-                line.push_str(&format!(" {}", bit));
-            }
-        }
-        line.push_str(" Q");
-        for sq in self.set_squares(s) {
-            line.push_str(&format!(" {}", sq));
-        }
-        line.push_str(&format!(" O {} L", set.sof));
-        for &q in &set.sofs {
-            line.push_str(&format!(" {}", q));
-        }
-        line.push_str(&format!(" N {}", set.floor_count));
-        line
-    }
 }
 
 // ---- Pattern generators ----------------------------------------------
 
-const TOP_LEFT: u8 = 1;
-const TOP_RIGHT: u8 = 2;
-const BOTTOM_LEFT: u8 = 4;
-const BOTTOM_RIGHT: u8 = 8;
 
 impl Y {
     /// A cell offset from `c`, or a cell beyond the board (neither wall nor
@@ -1891,208 +1743,6 @@ impl Y {
             self.n + 1
         } else {
             x as usize
-        }
-    }
-
-    fn count_bgp(&self, sq: usize, b: &mut i64, g: &mut i64) {
-        *b += self.boxes[sq] as i64;
-        *g += self.goal[sq] as i64;
-    }
-
-    /// Non-goal corners (already illegal) and the corner list.
-    fn find_corners(&mut self) {
-        self.corners = vec![Corner::default()];
-        for i in 0..=self.n {
-            let (col, row) = (i % self.stride, i / self.stride);
-            if col > 0 && col < self.width && row > 0 && row < self.height && !self.wall[i] {
-                let (u, dn, l, r) = (self.wall[self.nb(i, 0)], self.wall[self.nb(i, 2)], self.wall[self.nb(i, 1)], self.wall[self.nb(i, 3)]);
-                if (u || dn) && (l || r) {
-                    let mut types = 0;
-                    if u && l {
-                        types |= TOP_LEFT;
-                    }
-                    if u && r {
-                        types |= TOP_RIGHT;
-                    }
-                    if dn && l {
-                        types |= BOTTOM_LEFT;
-                    }
-                    if dn && r {
-                        types |= BOTTOM_RIGHT;
-                    }
-                    self.corners.push(Corner { sq: i, edge: [0; 4], types });
-                }
-            }
-        }
-        self.corners.push(Corner { sq: usize::MAX, ..Default::default() });
-    }
-
-    fn corner_count(&self) -> usize {
-        self.corners.len() - 2
-    }
-
-    /// Edge lengths between corners: positive for closed edges (a box on
-    /// them never leaves), negative for open straight lines.
-    fn closed_edges(&mut self) {
-        let cc = self.corner_count();
-        for i in 1..cc {
-            let sq = self.corners[i].sq;
-            let (c1, r1) = ((sq % self.stride) as i64, (sq / self.stride) as i64);
-            for j in i + 1..=cc {
-                let sq2 = self.corners[j].sq;
-                let (c2, r2) = ((sq2 % self.stride) as i64, (sq2 / self.stride) as i64);
-                if c1 != c2 && r1 != r2 {
-                    continue;
-                }
-                let (dx, dy) = (c2 - c1, r2 - r1);
-                let k = dx.abs().max(dy.abs()) - 1;
-                let d = if dx > 0 { 3 } else if dx < 0 { 1 } else if dy > 0 { 2 } else { 0 };
-                let mut a = sq;
-                let mut blocked = 0;
-                for _ in 0..=k + 1 {
-                    if self.wall[a] {
-                        break;
-                    }
-                    if !self.floor[self.lft(a, d)] || !self.floor[self.rgt(a, d)] {
-                        blocked += 1;
-                    }
-                    a = self.nb(a, d);
-                }
-                if blocked == k + 2 {
-                    self.corners[i].edge[d] = k + 2;
-                    if self.goal[sq2] {
-                        self.corners[j].edge[opp(d)] = k + 2;
-                    }
-                } else if a == self.nb(sq2, d) {
-                    self.corners[i].edge[d] = -(k + 2);
-                }
-            }
-        }
-    }
-
-    fn closed_edge_with_goals(&mut self) {
-        for i in 1..=self.corner_count() {
-            let sq = self.corners[i].sq;
-            let mut new_sets = 0;
-            let goal_corner = self.goal[sq] && !self.illegal[sq] && self.box_reach[sq];
-            let mut caps = [0i64; 4];
-            let mut squares: [Vec<usize>; 4] = Default::default();
-            for d in 0..4 {
-                let len = self.corners[i].edge[d];
-                if len <= 0 {
-                    continue;
-                }
-                let (mut b, mut g) = (0, 0);
-                let mut a = sq;
-                for _ in 0..len {
-                    self.count_bgp(a, &mut b, &mut g);
-                    a = self.nb(a, d);
-                }
-                if g != 0 && self.init_cand(g - b, 0, self.n) {
-                    let mut a = sq;
-                    for _ in 0..len {
-                        if self.legal_box(a) && self.box_reach[a] {
-                            self.add_square(a);
-                        }
-                        a = self.nb(a, d);
-                    }
-                    if goal_corner && !self.cand.boxes.is_empty() && len > 2 {
-                        new_sets += 1;
-                        caps[d] = self.cand.capacity;
-                        squares[d] = self.cand.boxes.clone();
-                    }
-                    self.commit(true, false, false);
-                }
-            }
-            if new_sets > 1 {
-                // Edges sharing a goal corner: one set for their union.
-                for d in 0..4 {
-                    if squares[d].is_empty() || !self.init_cand(caps[d], 0, self.n) {
-                        continue;
-                    }
-                    self.cand.boxes = squares[d].clone();
-                    for d2 in d + 1..4 {
-                        for k in 0..squares[d2].len() {
-                            let a = squares[d2][k];
-                            if a != sq {
-                                self.add_square(a);
-                                if self.boxes[a] {
-                                    if !self.goal[a] {
-                                        self.cand.capacity -= 1;
-                                    }
-                                } else if self.goal[a] {
-                                    self.cand.capacity += 1;
-                                }
-                            }
-                        }
-                    }
-                    if self.cand.boxes.len() != squares[d].len() {
-                        self.commit(true, false, true);
-                    }
-                }
-            }
-        }
-    }
-
-    fn four_block_b(&mut self) {
-        let lr = |y: &Y, c: usize| y.legal_box(c) && y.box_reach[c];
-        for i in 0..=self.n {
-            if !(self.floor[i] && lr(self, i)) {
-                continue;
-            }
-            for d in [UP, LEFT] {
-                let j = self.nb(i, d);
-                if !(self.floor[j] && lr(self, j)) {
-                    continue;
-                }
-                let (l1, r1, l2, r2) = (self.lft(i, d), self.rgt(i, d), self.lft(j, d), self.rgt(j, d));
-                if !((self.floor[l1] && self.floor[r2]) || (self.floor[r1] && self.floor[l2])) {
-                    continue;
-                }
-                let stuck = |y: &Y, l: usize, r: usize| y.wall[l] || y.wall[r] || (!lr(y, l) && !lr(y, r));
-                if stuck(self, l1, r1) && stuck(self, l2, r2) {
-                    let (mut b, mut g) = (0, 0);
-                    self.count_bgp(i, &mut b, &mut g);
-                    self.count_bgp(j, &mut b, &mut g);
-                    if g < 2 && self.init_cand(1 - b, 0, self.box_limit()) {
-                        self.add_square(i);
-                        self.add_square(j);
-                        self.commit(true, false, false);
-                    }
-                }
-            }
-        }
-    }
-
-    fn three_block(&mut self) {
-        let lr = |y: &Y, c: usize| y.floor[c] && y.legal_box(c) && y.box_reach[c];
-        for i in 1..=self.n {
-            if !self.wall[i] {
-                continue;
-            }
-            for d in 0..4 {
-                let j = self.at(i, self.off[d]);
-                if !(j <= self.n && lr(self, j) && self.floor[self.at(i, self.off[left(d)])]) {
-                    continue;
-                }
-                let k = self.at(j, self.off[left(d)]);
-                if !(k <= self.n && lr(self, k) && self.floor[self.at(k, self.off[left(d)])]) {
-                    continue;
-                }
-                let m = self.at(k, self.off[d]);
-                if m <= self.n && lr(self, m) && self.wall[self.at(m, self.off[left(d)])] && self.floor[self.at(m, self.off[right(d)])] {
-                    let (mut b, mut g) = (0, 0);
-                    for s in [j, k, m] {
-                        self.count_bgp(s, &mut b, &mut g);
-                    }
-                    if g < 3 && self.init_cand(2 - b, 0, self.box_limit()) {
-                        self.add_square(j);
-                        self.add_square(k);
-                        self.add_square(m);
-                        self.commit(true, false, false);
-                    }
-                }
-            }
         }
     }
 
@@ -2155,91 +1805,6 @@ impl Y {
         }
     }
 
-    fn blocked_tunnel(&mut self) {
-        for i in 1..=self.n {
-            if !self.floor[i] || self.goal[i] {
-                continue;
-            }
-            for d in 0..4 {
-                let (f, b) = (self.nb(i, d), self.back(i, d));
-                if self.wall[self.lft(i, d)]
-                    && self.wall[self.rgt(i, d)]
-                    && self.legal_box(b)
-                    && self.legal_box(f)
-                    && (self.wall[self.lft(f, d)] || self.wall[self.rgt(f, d)])
-                {
-                    for side in [self.rgt(b, d), self.lft(b, d)] {
-                        if self.legal_box(side) && self.init_cand(-1, i, self.box_limit()) {
-                            self.add_square(f);
-                            self.add_square(b);
-                            self.add_square(side);
-                            self.commit(true, false, false);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// `MakeGateDeadlockCandidate`: patterns A..G around the gate (see YASS).
-    fn make_gate_candidate(&mut self, s1: usize, s2: usize, s3: usize, d: usize, old_player: usize) -> bool {
-        let s2 = if s2 == 0 { s1 } else { s2 };
-        let mut s3 = if s3 == 0 { s2 } else { s3 };
-        let lr = |y: &Y, c: usize| y.legal_reachable(c);
-        let mut result = lr(self, s1)
-            && lr(self, s2)
-            && lr(self, s3)
-            && !(self.goal[s1] && self.goal[s2] && self.goal[s3])
-            && (s2 == s1 || s3 == s2 || !(self.goal[self.nb(s1, d)] && self.goal[self.back(s2, d)]))
-            && !(s2 == self.nb(s1, d) && (self.wall[self.lft(s2, d)] || self.wall[self.rgt(s2, d)]))
-            && self.init_cand(-1, 0, self.box_limit())
-            && self.add_square(s1)
-            && (s2 == s1 || self.add_square(s2))
-            && (s3 == s2 || self.add_square(s3));
-        if result {
-            if !self.boxes[s1] {
-                self.cand.capacity += 1;
-            }
-            if s2 != s1 && !self.boxes[s2] {
-                self.cand.capacity += 1;
-            }
-            if s3 != s2 && !self.boxes[s3] {
-                self.cand.capacity += 1;
-            }
-            if s2 == self.nb(s1, d) && !lr(self, self.lft(s2, d)) && !lr(self, self.rgt(s2, d)) && self.wall[self.lft(s1, d)] && self.wall[self.rgt(s1, d)] {
-                // The second box cannot move sideways: dead whatever the
-                // push direction.
-            } else {
-                self.cand.flags |= DIR[d] | PLAYER_OUTSIDE;
-                if s3 != s2 {
-                    self.cand.flags |= IS_A_DEADLOCK;
-                    self.cand.center = self.nb(s1, d);
-                    s3 = (2 * s1 as isize - s3 as isize) as usize;
-                    if self.floor[s3] {
-                        self.cand.sof = -(s3 as i64);
-                        self.cand.flags |= ONLY_LISTED_OUTSIDE_AREAS;
-                        if old_player == self.cand.center {
-                            self.cand.flags &= !DIR[d];
-                        }
-                    } else {
-                        result = false;
-                    }
-                }
-            }
-        }
-        result
-    }
-
-    fn extended_gate_sets(&mut self, sq: usize, nb: usize, d: usize, old_player: usize) {
-        let nb = if nb == sq { 0 } else { nb };
-        let sq = self.back(sq, d);
-        for s3 in [self.lft(sq, d), self.rgt(sq, d)] {
-            if self.make_gate_candidate(sq, nb, s3, d, old_player) {
-                self.commit(false, false, true);
-            }
-        }
-    }
-
     fn set_boxes_on_board(&mut self, on: bool) {
         for b in 1..=self.box_count {
             let sq = self.box_pos[b];
@@ -2247,145 +1812,9 @@ impl Y {
         }
     }
 
-    fn gates_and_tunnels(&mut self) {
-        let old_player = self.player;
-        self.move_player(0);
-        self.set_boxes_on_board(false);
-        for sq in 0..=self.n {
-            if !(self.legal_reachable(sq) && ((self.wall[self.nb(sq, 0)] && self.wall[self.nb(sq, 2)]) || (self.wall[self.nb(sq, 1)] && self.wall[self.nb(sq, 3)]))) {
-                continue;
-            }
-            for d in 0..4 {
-                let nb = self.nb(sq, d);
-                let opn = self.back(sq, d);
-                if !(self.legal_reachable(nb) && self.legal_reachable(opn)) {
-                    continue;
-                }
-                if self.gate[sq] {
-                    self.set_boxes_on_board(true);
-                    // The near side is `opn` for pushes in direction `dd`.
-                    for (side, dd, step) in [(nb, d, self.off[d]), (opn, opp(d), -self.off[d])] {
-                        let mut side = side;
-                        let mut goals = self.goal[sq] as i64 + self.goal[side] as i64;
-                        let mut s2 = side;
-                        let mut g = goals;
-                        while g == 0 && self.wall[self.lft(s2, d)] && self.wall[self.rgt(s2, d)] && self.legal_reachable(self.at(s2, step)) {
-                            s2 = self.at(s2, step);
-                            g += self.goal[s2] as i64;
-                        }
-                        if g == 0 && !self.legal_reachable(self.at(s2, step)) {
-                            side = sq; // a one-way tunnel
-                        }
-                        if self.make_gate_candidate(sq, side, 0, dd, old_player) && self.commit(false, false, false) {
-                            self.extended_gate_sets(sq, side, dd, old_player);
-                            if side == self.at(sq, step) {
-                                let further = self.at(side, step);
-                                if self.make_gate_candidate(sq, further, 0, dd, old_player) {
-                                    goals += self.goal[further] as i64;
-                                    if goals < 2 && self.commit(false, false, false) {
-                                        self.extended_gate_sets(sq, further, dd, old_player);
-                                    }
-                                    if self.floor[self.lft(side, d)] && self.floor[self.rgt(side, d)] && self.make_gate_candidate(side, further, 0, dd, old_player) {
-                                        self.commit(false, false, false);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    self.set_boxes_on_board(false);
-                } else if !self.goal[nb] && self.illegal_floor(self.lft(nb, d)) && self.illegal_floor(self.rgt(nb, d)) {
-                    if self.init_cand(1, 0, self.box_limit()) && self.add_square(sq) && self.add_square(nb) {
-                        self.set_boxes_on_board(true);
-                        if self.boxes[sq] {
-                            self.cand.capacity -= 1;
-                        }
-                        if self.boxes[nb] {
-                            self.cand.capacity -= 1;
-                        }
-                        self.commit(false, false, false);
-                        self.set_boxes_on_board(false);
-                    }
-                }
-            }
-        }
-        self.set_boxes_on_board(true);
-        self.move_player(old_player);
-    }
-
-    fn illegal_floor(&self, c: usize) -> bool {
-        !self.wall[c] && self.floor[c] && self.illegal[c]
-    }
-
-    fn diagonal_fences(&mut self) {
-        let cc = self.corner_count();
-        for i in 1..cc {
-            let sq = self.corners[i].sq;
-            for ct in [TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT] {
-                if self.corners[i].types & ct == 0 {
-                    continue;
-                }
-                let step = if ct == TOP_LEFT || ct == BOTTOM_RIGHT { self.stride - 1 } else { self.stride + 1 };
-                if !self.wall[sq - step] {
-                    continue;
-                }
-                let mut a = sq;
-                let mut len: i64 = 0;
-                let mut j = i + 1;
-                loop {
-                    len += 1;
-                    a += step;
-                    if !self.wall[a] {
-                        while self.corners[j].sq < a {
-                            j += 1;
-                        }
-                    }
-                    if self.corners[j].sq != a {
-                        break;
-                    }
-                }
-                let lim = self.box_limit() as i64;
-                if self.wall[a] && len > 1 && len <= lim && self.init_cand(-1, sq, self.box_limit()) {
-                    let mut a = match ct {
-                        TOP_LEFT => sq + 1,
-                        TOP_RIGHT => sq - 1,
-                        _ => sq - self.stride,
-                    };
-                    loop {
-                        if !self.wall[a] {
-                            self.add_square(a);
-                        }
-                        a += step;
-                        len -= 1;
-                        if len < 0 {
-                            break;
-                        }
-                    }
-                    self.cand.flags |= DIAGONAL_CENTER;
-                    self.commit(true, true, false);
-                }
-            }
-        }
-    }
-
-    fn current_position(&mut self) {
-        if self.init_cand(-1, self.player, self.box_limit()) {
-            self.calc(R_DO_PUSH);
-            let st = self.reach[R_DO_PUSH].stamp;
-            for b in 1..=self.box_count {
-                let sq = self.box_pos[b];
-                if self.reach[R_DO_PUSH].sq[sq] == st + 1 {
-                    self.add_square(sq);
-                }
-            }
-            if !self.cand.boxes.is_empty() {
-                self.commit(true, true, false);
-            }
-        }
-    }
-
     fn fenced_in_areas(&mut self) {
         let mut s = 0;
-        while s < self.sets.len() - 1 {
+        while s < self.sets.len() - 1 && !self.out_of_time() {
             s += 1;
             if self.sets[s].center != 0 {
                 self.load_cand(s);
@@ -2398,209 +1827,10 @@ impl Y {
         }
     }
 
-    fn semi_closed_lines(&mut self) {
-        let cc = self.corner_count();
-        for i in 1..cc {
-            let sq = self.corners[i].sq;
-            for d in 0..4 {
-                let e = self.corners[i].edge[d];
-                if e < 0 {
-                    let len = -e;
-                    self.semi_closed_line(sq, len, d);
-                    let end = (sq as isize + (len as isize - 1) * self.off[d]) as usize;
-                    self.semi_closed_line(end, len, opp(d));
-                }
-            }
-        }
-    }
-
-    /// A line between two corners whose walls on one side have one-square
-    /// gaps: boxes on every other square of the line plus boxes in the gaps.
-    fn semi_closed_line(&mut self, start: usize, len: i64, d: usize) {
-        for g in 0..2 {
-            if !self.init_cand(-1, 0, self.box_limit()) {
-                continue;
-            }
-            let mut len = len.abs();
-            let mut a = start;
-            let mut k = a;
-            let mut at_line = Vec::new();
-            let mut at_side = Vec::new();
-            let mut walled_both = 0;
-            for j in 0..len {
-                if a == k && !self.legal_reachable(a) {
-                    if j == len - 1 && walled_both == 0 {
-                        len = -len.abs();
-                    }
-                    k = self.nb(k, d);
-                }
-                let mut b = if g == 0 { self.lft(a, d) } else { self.rgt(a, d) };
-                if self.floor[b] {
-                    if self.wall[self.back(b, d)] && self.wall[self.nb(b, d)] && a == k {
-                        if self.try_box(b) {
-                            at_side.push(b);
-                        } else {
-                            len = -len.abs();
-                            break;
-                        }
-                    } else {
-                        len = -len.abs();
-                        break;
-                    }
-                } else {
-                    b = if g != 0 { self.lft(a, d) } else { self.rgt(a, d) };
-                    if self.wall[b] {
-                        b = 0;
-                    }
-                }
-                if a == k {
-                    if self.try_box(a) {
-                        at_line.push(a);
-                        if b == 0 {
-                            walled_both += 1;
-                        }
-                    } else {
-                        len = -len.abs();
-                        break;
-                    }
-                    k = self.nb(self.nb(k, d), d);
-                } else {
-                    self.add_floor(a);
-                }
-                a = self.nb(a, d);
-            }
-            if len > 0 && self.cand.goal_count == 0 {
-                self.cand.flags |= ONLY_LISTED_FLOORS;
-                if self.commit(false, false, false) && !at_line.is_empty() {
-                    for c in 0..=self.n {
-                        self.cand.colors[c] = if self.wall[c] { BLACK } else { WHITE };
-                    }
-                    for &c in at_line.iter().chain(at_side.iter()) {
-                        self.cand.colors[c] = DARK;
-                    }
-                    let saved = self.cand.clone();
-                    for &side in &at_side {
-                        self.cand = saved.clone();
-                        // A fake center until the area is fenced in.
-                        self.cand.center = side;
-                        let k = if g == 0 { self.lft(side, d) } else { self.rgt(side, d) };
-                        if self.floor[k] && self.try_floor(k) {
-                            self.remove_square(side);
-                            self.add_floor(side);
-                            self.cand.escaped = self.cand.boxes.len() as i64;
-                            self.commit(true, true, false);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn closed_edge_fences(&mut self) {
-        let cc = self.corner_count();
-        for i in 1..cc {
-            let sq = self.corners[i].sq;
-            for d in 0..4 {
-                let len = self.corners[i].edge[d];
-                if !(len > 0 && self.init_cand(-1, sq, self.box_limit())) {
-                    continue;
-                }
-                self.init_colors();
-                let (mut b, mut g) = (0, 0);
-                let mut a = sq;
-                for _ in 0..len {
-                    self.count_bgp(a, &mut b, &mut g);
-                    self.cand.colors[a] = LIGHT;
-                    a = self.nb(a, d);
-                }
-                let capacity = g - b;
-                let mut was_illegal = Vec::new();
-                if capacity <= 0 {
-                    // A full edge: no box may enter it.
-                    let mut a = sq;
-                    for _ in 0..len {
-                        was_illegal.push(self.illegal[a]);
-                        self.illegal[a] = true;
-                        a = self.nb(a, d);
-                    }
-                }
-                for pass in 0..2 {
-                    for side in 0..2 {
-                        for j in 0..len {
-                            if self.cand.goal_count > self.box_count as i64 {
-                                continue;
-                            }
-                            let base = (sq as isize + j as isize * self.off[d]) as usize;
-                            let a = if side == 0 { self.lft(base, d) } else { self.rgt(base, d) };
-                            if self.cand.colors[a] == WHITE {
-                                if pass == 0 {
-                                    self.try_box(a);
-                                } else if !self.try_floor(a) {
-                                    self.cand.goal_count = self.box_count as i64 + 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                self.commit(true, true, false);
-                if capacity <= 0 {
-                    let mut a = sq;
-                    for w in was_illegal {
-                        self.illegal[a] = w;
-                        a = self.nb(a, d);
-                    }
-                }
-            }
-        }
-    }
-
-    fn overflow_areas(&mut self) {
-        let goals = self.goal_pos.len() - 1;
-        let mut visited = vec![false; self.n + 1];
-        let unreachable = |y: &Y, sq: usize, g: usize| y.target_dist[g][sq] == u32::MAX;
-        for sq in 0..=self.n {
-            if !self.legal_reachable(sq) || visited[sq] {
-                continue;
-            }
-            let lost: Vec<usize> = (0..goals).filter(|&g| unreachable(self, sq, g)).collect();
-            if lost.is_empty() || lost.len() >= goals / 2 || !self.init_cand((goals - lost.len()) as i64, 0, self.n) {
-                continue;
-            }
-            let mut empty = 0;
-            for idx in sq..=self.n {
-                if self.legal_reachable(idx) && !visited[idx] && lost.iter().all(|&g| unreachable(self, idx, g)) && self.add_square(idx) {
-                    if !self.boxes[idx] {
-                        empty += 1;
-                    } else {
-                        self.cand.capacity -= 1;
-                    }
-                }
-            }
-            self.cand.capacity = self.cand.capacity.min(empty);
-            if self.commit(false, false, false) {
-                for &b in &self.cand.boxes {
-                    visited[b] = true;
-                }
-            }
-        }
-    }
-
     pub(crate) fn run(&mut self) {
-        self.find_corners();
-        self.closed_edges();
-        self.closed_edge_with_goals();
-        self.four_block_b();
-        self.gates_and_tunnels();
         self.double_l();
-        self.three_block();
-        self.blocked_tunnel();
-        self.diagonal_fences();
-        self.current_position();
         self.fenced_in_areas();
-        self.semi_closed_lines();
-        self.closed_edge_fences();
         self.frozen_goals();
-        self.overflow_areas();
         for s in (1..self.sets.len()).rev() {
             if self.sets[s].center != 0 && self.is_redundant(s) {
                 self.delete_set(s);
@@ -2862,6 +2092,9 @@ impl Y {
     /// goals; each such area becomes a controller set followed by the
     /// freeze set of the frozen goals.
     fn find_deadlocks(&mut self, set: &[usize], freezing: bool) {
+        if self.out_of_time() {
+            return;
+        }
         let goals = self.goal_pos.len() - 1;
         let mut in_set = vec![false; goals + 1];
         for &g in set {
@@ -2963,8 +2196,6 @@ impl Y {
                     }
                 }
                 self.area_overflow_and_underflow(goals_in_set, &in_set);
-            } else if goals_in_set == 1 {
-                self.gate_freeze_sets(set[0], &in_set, freezing);
             }
         }
         for g in 1..=goals {
@@ -3028,69 +2259,6 @@ impl Y {
                     }
                 }
                 self.set_cell(gsq, Cell { wall: true, ..Default::default() });
-            }
-        }
-    }
-
-    /// A single (non-corner) goal near a walled gate: when a box freezes
-    /// there, the area behind the gate may hold at most its goals.
-    fn gate_freeze_sets(&mut self, g0: usize, in_set: &[bool], freezing: bool) {
-        let goals = self.goal_pos.len() - 1;
-        let gsq = self.goal_pos[g0];
-        for d in 0..4 {
-            let mut distance = 0;
-            let mut sq = gsq;
-            self.cand.goal_count = 0;
-            loop {
-                if self.goal[sq] {
-                    self.cand.goal_count += 1;
-                }
-                let nb = self.nb(sq, d);
-                if self.floor[nb] {
-                    if self.gate[sq] && self.wall[self.lft(sq, d)] && self.wall[self.rgt(sq, d)] {
-                        self.set_boxes_on_board(false);
-                        self.boxes[sq] = true;
-                        self.player = nb;
-                        let area = self.calc(R_DO_PUSH);
-                        self.boxes[sq] = false;
-                        if area > 4 {
-                            let j = (1..=goals).filter(|&g| self.reached(R_DO_PUSH, self.goal_pos[g])).count() as i64;
-                            if self.cand.goal_count + 1 + j < goals as i64 && self.set_count() < MAX_DEADLOCK_SETS - 2 && self.init_cand(self.cand.goal_count + j, 0, self.n) {
-                                let mut old_count = self.set_count() as i64;
-                                self.cand.flags = CONTROLLER | OVERFLOW_SET | PLAYER_OUTSIDE;
-                                for b in 1..=self.box_count {
-                                    let bp = self.box_pos[b];
-                                    if self.reached(R_DO_PUSH, bp) {
-                                        self.boxes[bp] = true;
-                                    }
-                                }
-                                for i in 0..=self.n {
-                                    if self.reached(R_DO_PUSH, i) && self.legal_reachable(i) {
-                                        if self.add_square(i) {
-                                            if self.boxes[i] {
-                                                self.cand.capacity -= 1;
-                                            }
-                                        } else {
-                                            old_count = -1;
-                                        }
-                                    }
-                                }
-                                if old_count == self.set_count() as i64 && self.commit(false, false, false) && !self.create_freeze_set(1, in_set, freezing, true) {
-                                    self.undo_pair(old_count as usize);
-                                }
-                            }
-                        }
-                        distance = 4;
-                    } else {
-                        distance += 1;
-                        sq = nb;
-                    }
-                } else {
-                    distance = 4;
-                }
-                if distance > 2 {
-                    break;
-                }
             }
         }
     }
@@ -3217,36 +2385,46 @@ impl Y {
 
 /// Our direction index (level.rs: up, down, left, right) for YASS's (up,
 /// left, down, right).
-#[allow(dead_code)]
 const OUR_DIR: [usize; 4] = [0, 2, 1, 3];
 
 /// The precalculated sets of a level, indexed for push checks.
-#[allow(dead_code)]
 pub struct DeadSets {
     pub sets: Vec<DeadSet>,
     /// For each of our squares, the sets containing it (ascending indices
     /// into `sets`).
     pub square_sets: Vec<Vec<u32>>,
-    /// Most boxes each set's squares may hold: `capacity` + start boxes on
-    /// its squares. A set "has room" while it holds fewer than this.
+    /// Most boxes each set's squares may hold: `capacity` + boxes on its
+    /// squares in YASS's start position (see `forced_pushes`). A set "has room" while it holds fewer than this.
     pub limits: Vec<i32>,
     /// Squares YASS treats as walls (filled dead-end tubes, boxes frozen on
     /// goals at the start).
     yass_wall: Vec<bool>,
     /// Squares no box may stand on in YASS (dead or unreachable for boxes).
     illegal: Vec<bool>,
+    /// YASS's start position is not always the level's: a box the player can
+    /// only push out of a dead-end tube is pushed first, and boxes frozen on
+    /// goals become walls. The sets hold only after these opening pushes, so
+    /// `push_overflows` must not be asked about them.
+    pub forced_pushes: usize,
 }
 
-#[allow(dead_code)]
 impl DeadSets {
-    pub fn new(board: &Board) -> DeadSets {
+    /// Every set is proved on its own, so those found within `limit` are valid.
+    pub fn new(board: &Board, limit: Duration) -> DeadSets {
         let n = board.num_squares;
         let mut yass_wall = vec![true; n];
         let mut illegal = vec![true; n];
         let mut sets = Vec::new();
-        if let Some(mut y) = Y::new(board, Duration::from_secs(300)) {
-            y.run();
-            sets = y.public_sets(board);
+        let mut starts = Vec::new();
+        let mut forced_pushes = 0;
+        if let Some(mut y) = Y::new(board, limit) {
+            starts = y.box_pos[1..].iter().filter_map(|&c| y.our_square(board, c)).collect();
+            // Without a clear account of the opening pushes, use no sets.
+            if let Some(k) = forced_opening_pushes(board, &starts) {
+                forced_pushes = k;
+                y.run();
+                sets = y.public_sets(board);
+            }
             for c in 0..=y.n {
                 if let Some(sq) = y.our_square(board, c) {
                     yass_wall[sq as usize] = y.wall[c];
@@ -3260,10 +2438,10 @@ impl DeadSets {
             for &sq in &s.squares {
                 square_sets[sq as usize].push(i as u32);
             }
-            let on = s.squares.iter().filter(|&&sq| board.start_boxes.contains(&sq)).count() as i32;
+            let on = s.squares.iter().filter(|&&sq| starts.contains(&sq)).count() as i32;
             limits.push(s.capacity + on);
         }
-        DeadSets { sets, square_sets, limits, yass_wall, illegal }
+        DeadSets { sets, square_sets, limits, yass_wall, illegal, forced_pushes }
     }
 
     /// Further boxes set `s` can take in the position `boxes`.
@@ -3307,10 +2485,7 @@ impl DeadSets {
             } else if s > 0 && self.freeze_triggers(board, s, boxes, from, to) {
                 // The push completes a freeze set while its controller set
                 // holds the wrong number of boxes.
-                if f & PLAYER_OUTSIDE_FREEZE == 0 {
-                    return Some(s);
-                }
-                deferred.push(s);
+                return Some(s);
             }
         }
         let mut after = boxes.to_vec();
@@ -3320,7 +2495,7 @@ impl DeadSets {
             let set = &self.sets[s];
             let f = set.flags;
             let center_unreached = set.center.is_some_and(|c| !reach_after[c as usize]);
-            if !((center_unreached && f & (PLAYER_OUTSIDE | CONTROLLER | FREEZE) == PLAYER_OUTSIDE) || f & PLAYER_OUTSIDE_FREEZE != 0) {
+            if !center_unreached {
                 continue;
             }
             if set.square_outside_fence.is_some_and(|q| reach_after[q as usize]) {
@@ -3415,31 +2590,30 @@ impl DeadSets {
     }
 }
 
-/// The precalculated sets for the level's start position (empty when YASS
-/// would reject the level).
-#[allow(dead_code)]
-pub fn compute(board: &Board) -> Vec<DeadSet> {
-    DeadSets::new(board).sets
+/// How many pushes lead from the level's start to YASS's start position
+/// `starts`: none, or one box pushed straight out of its tube (boxes missing
+/// from `starts` altogether are the ones YASS turned into walls). None if
+/// the difference is anything else.
+fn forced_opening_pushes(board: &Board, starts: &[u16]) -> Option<usize> {
+    let moved: Vec<u16> = starts.iter().copied().filter(|q| !board.start_boxes.contains(q)).collect();
+    let [to] = moved[..] else { return moved.is_empty().then_some(0) };
+    let gone = board.start_boxes.iter().filter(|q| !starts.contains(q));
+    gone.flat_map(|&from| (0..4).map(move |d| (from, d)))
+        .filter_map(|(from, d)| {
+            let mut q = from;
+            let mut pushes = 0;
+            while q != to {
+                q = board.neighbors[q as usize][d];
+                if q == crate::level::NONE {
+                    return None;
+                }
+                pushes += 1;
+            }
+            Some(pushes)
+        })
+        .min()
 }
 
-/// Commit-time and final sets in the instrumented YASS's dump format
-/// (YASS square numbers), for diff-testing.
-pub fn dump(board: &Board) -> String {
-    let Some(mut y) = Y::new(board, Duration::from_secs(300)) else {
-        return String::new();
-    };
-    y.run();
-    let mut s = y.log.join("\n");
-    s.push('\n');
-    for i in 1..y.sets.len() {
-        s.push_str(&y.dump_set(i, 'F'));
-        s.push('\n');
-    }
-    s.push_str(&format!("DS END {} {}\n", y.width, y.height));
-    s
-}
-
-#[allow(dead_code)]
 impl Y {
     fn our_square(&self, board: &Board, c: usize) -> Option<u16> {
         let (x, yy) = (c % self.stride, c / self.stride);
@@ -3492,13 +2666,33 @@ mod tests {
     #######
 ";
 
+    /// The generator must stop, not just stop storing sets, when its time is
+    /// up: with hundreds of goals it used to run on for a minute.
+    #[test]
+    fn generator_stops_at_its_limit() {
+        // Alternating boxes and goals fill a large room.
+        let mut rows = vec!["#".repeat(34)];
+        for y in 0..16 {
+            let row: String = (0..30).map(|x| if (x + y) % 2 == 0 { '$' } else { '.' }).collect();
+            rows.push(format!("# {row} #"));
+        }
+        rows.insert(1, format!("#@{}#", " ".repeat(31)));
+        rows.push(format!("#{}#", " ".repeat(32)));
+        rows.push("#".repeat(34));
+        let b = board(&rows.join("\n"));
+        let mut y = Y::new(&b, Duration::from_millis(100)).unwrap();
+        let start = Instant::now();
+        y.run();
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    }
+
     /// Filling a plain set to its limit and pushing one more box into it
     /// from outside is an overflow; the same push into a set with room is
     /// not reported by that set.
     #[test]
     fn plain_sets_overflow_at_their_limit() {
         let b = board(LEVEL);
-        let ds = DeadSets::new(&b);
+        let ds = DeadSets::new(&b, Duration::from_secs(60));
         assert!(ds.sets.len() > 20, "{} sets", ds.sets.len());
         let reach = vec![true; b.num_squares];
         let mut checked = 0;
@@ -3538,7 +2732,7 @@ mod tests {
     #[test]
     fn player_outside_sets_need_the_player_outside() {
         let b = board(LEVEL);
-        let ds = DeadSets::new(&b);
+        let ds = DeadSets::new(&b, Duration::from_secs(60));
         let (s, set) = ds
             .sets
             .iter()

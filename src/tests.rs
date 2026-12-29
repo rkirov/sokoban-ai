@@ -385,26 +385,108 @@ fn gate_pushes_are_forced_only_through_articulation_squares() {
     assert!(!b.forced[sq(1, 2)][right]);
 }
 
-/// Backward search in both move shapes (unit pulls and macro pulls) must
+/// Backward search in both move shapes (unit pulls and macro pulls), from one
+/// queue and from feature cells, must
 /// return solutions that replay on the original level text: the pulls are
 /// expanded back into unit moves from each parent position.
 #[test]
-fn backward_solutions_replay_in_both_move_shapes() {
+fn backward_solutions_replay_in_every_variant() {
     let text = std::fs::read_to_string("levels/microban1.txt").unwrap();
-    let mut solved = [0; 2];
+    let variants = [(false, false), (false, true), (true, false), (true, true)];
+    let mut solved = [0; 4];
     for lvl in parse_collection(&text).iter().take(40) {
         let b = Board::from_level(lvl).unwrap();
         if b.goals.len() != b.start_boxes.len() {
             continue;
         }
-        for (k, macro_pulls) in [false, true].into_iter().enumerate() {
-            let opts = Options { mode: Mode::Greedy, macro_pulls, max_nodes: 200_000, ..Options::default() };
+        for (k, (macro_pulls, cells)) in variants.into_iter().enumerate() {
+            let opts = Options { mode: Mode::Greedy, macro_pulls, cells, max_nodes: 200_000, ..Options::default() };
             if let Outcome::Solved { pushes, .. } = crate::solver::solve_backward(&b, &opts) {
                 let moves = pushes_to_moves(&b, &pushes).expect("reconstruction");
-                assert_eq!(verify_lurd(lvl, &moves), Ok(pushes.len()), "{} macro={macro_pulls}", lvl.name);
+                assert_eq!(verify_lurd(lvl, &moves), Ok(pushes.len()), "{} macro={macro_pulls} cells={cells}", lvl.name);
                 solved[k] += 1;
             }
         }
     }
-    assert!(solved[0] >= 35 && solved[1] >= 35, "{solved:?}");
+    assert!(solved.iter().all(|&n| n >= 35), "{solved:?}");
+}
+
+/// YASS's precalculated deadlock sets must accept every push of a real
+/// solution. The solutions come from FESS, which does not use the sets. The
+/// named levels open with forced pushes or boxes frozen on goals, where
+/// YASS's start position differs from the level's.
+#[test]
+fn yass_dead_sets_accept_real_solutions() {
+    use crate::yassdeadsets::DeadSets;
+    let cases = [
+        ("levels/microban1.txt", (1..=155).step_by(5).chain([15, 66, 149]).collect::<Vec<usize>>()),
+        ("levels/xsokoban.txt", vec![1, 2, 10, 21, 44, 48, 56, 67]),
+    ];
+    let (mut replayed, mut with_forced) = (0, 0);
+    for (file, numbers) in cases {
+        let levels = parse_collection(&std::fs::read_to_string(file).unwrap());
+        for n in numbers {
+            let b = Board::from_level(&levels[n - 1]).unwrap();
+            let opts = Options { max_nodes: 20_000, ..Options::default() };
+            let Outcome::Solved { pushes, .. } = crate::fess::solve(&b, &opts) else { continue };
+            let sets = DeadSets::new(&b, std::time::Duration::from_secs(60));
+            let mut boxes = vec![false; b.num_squares];
+            for &q in &b.start_boxes {
+                boxes[q as usize] = true;
+            }
+            for (k, &(from, dir)) in pushes.iter().enumerate() {
+                let to = b.neighbors[from as usize][dir as usize];
+                let mut after = boxes.clone();
+                after[from as usize] = false;
+                after[to as usize] = true;
+                let mut reach = vec![false; b.num_squares];
+                reach[from as usize] = true;
+                let mut stack = vec![from];
+                while let Some(q) = stack.pop() {
+                    for &m in &b.neighbors[q as usize] {
+                        if m != crate::level::NONE && !reach[m as usize] && !after[m as usize] {
+                            reach[m as usize] = true;
+                            stack.push(m);
+                        }
+                    }
+                }
+                if k >= sets.forced_pushes {
+                    let hit = sets.push_overflows(&b, &boxes, &reach, from, to, dir as usize);
+                    assert!(hit.is_none(), "{file} #{n}: push {k} rejected by {:?}", sets.sets[hit.unwrap()]);
+                }
+                boxes = after;
+            }
+            replayed += 1;
+            with_forced += (sets.forced_pushes > 0) as usize;
+        }
+    }
+    assert!(replayed >= 35 && with_forced >= 6, "{replayed} replayed, {with_forced} with forced pushes");
+}
+
+/// The packing-order search stops at its limits even in the middle of a
+/// deep dive (it once unwound a single level and ran on for minutes).
+#[test]
+fn packing_order_search_stops_at_its_limit() {
+    let levels = parse_collection(&std::fs::read_to_string("levels/xsokoban.txt").unwrap());
+    for n in [18, 22, 55] {
+        let b = Board::from_level(&levels[n - 1]).unwrap();
+        let opts = Options { max_nodes: 1000, ..Options::default() };
+        let Outcome::Exhausted { stats } = crate::posearch::solve(&b, &opts) else { panic!("#{n}: expected to hit the limit") };
+        // At most one more expansion's worth of children.
+        assert!((1000..1300).contains(&stats.expanded), "#{n}: {} positions", stats.expanded);
+    }
+}
+
+/// FESS and the backward search reach a common position on Sasquatch #12
+/// long before either solves it: the joined halves are a solution.
+#[test]
+fn forward_and_backward_halves_join() {
+    let levels = parse_collection(&std::fs::read_to_string("levels/sasquatch1.txt").unwrap());
+    let b = Board::from_level(&levels[11]).unwrap();
+    let opts = Options { time_limit: std::time::Duration::from_secs(60), ..Options::default() };
+    let (outcome, tag) = crate::solve_auto(&b, &opts, &[crate::Strategy::Fess, crate::Strategy::Backward(0)]);
+    let Outcome::Solved { pushes, .. } = outcome else { panic!("not solved") };
+    let moves = pushes_to_moves(&b, &pushes).expect("reconstruction");
+    assert_eq!(verify_lurd(&levels[11], &moves), Ok(pushes.len()));
+    assert_eq!(tag, "meeting");
 }
