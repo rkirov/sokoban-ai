@@ -184,12 +184,12 @@ pre.mermaid { background: var(--surface); border: 1px solid var(--rule); border-
 <header class="hero">
   <div class="eyebrow">sokoban-ai · how the solver works</div>
   <h1>Sokoban Solver Field Notes</h1>
-  <p class="lede">A reference for the Rust solver in <a href="https://github.com/rkirov/sokoban-ai">rkirov/sokoban-ai</a>: what each part does, why it is there, how it stays correct, and where it lives in the code. At 10 seconds per level it solves 490 of 493 Microban levels and 158 of 163 SokHard levels, more than YASS, Festival and Takaken report on that pack. Given 40 seconds it solves all of SokHard.</p>
+  <p class="lede">A reference for the Rust solver in <a href="https://github.com/rkirov/sokoban-ai">rkirov/sokoban-ai</a>: what each part does, why it is there, how it stays correct, and where it lives in the code. At 10 seconds per level it solves 2,799 of the 3,272 levels in the Large Test Suite. The published results on faster machines are 3,074 for soksolv and 2,864 for Festival.</p>
   <div class="meta">
-    <span>~5,700 lines of Rust in <code>src/</code></span>
-    <span>36 tests</span>
+    <span>~11,200 lines of Rust in <code>src/</code></span>
+    <span>44 tests</span>
     <span>One dependency (<code>rustc-hash</code>)</span>
-    <span>Code pointers link to commit <code>5135344</code></span>
+    <span>Line-numbered code pointers link to the older commit <code>5135344</code></span>
   </div>
 </header>
 
@@ -198,21 +198,23 @@ pre.mermaid { background: var(--surface); border: 1px solid var(--rule); border-
 <div class="prose">
 <p>The solver runs four different searches at the same time, one per thread, and reports the first solution that replays correctly against the original level. Each search is strong on a different kind of level:</p>
 <ul>
-  <li><strong>Forward A*</strong> finds push-optimal solutions on small and medium levels.</li>
+  <li><strong>Forward A*</strong> finds push-optimal solutions on small and medium levels. It gets 2 seconds, then its thread turns to a backward search.</li>
   <li><strong>FESS</strong> (feature-space search over whole-box moves, guided by a packing plan) handles large levels that need a plan.</li>
-  <li><strong>Backward search</strong> starts from the solved position and pulls boxes. Levels cramped around their goals are easy in this direction. It runs twice, both times greedy: once over single pulls and once over macro pulls, where one box is pulled any distance.</li>
+  <li><strong>Backward search</strong> starts from the solved position and pulls boxes. Levels cramped around their goals are easy in this direction. It runs in three forms: greedy over single pulls, the same with one queue per feature cell, and feature cells over macro pulls, where one box is pulled any distance.</li>
+  <li><strong>Packing-order search</strong>, re-derived from YASS, has the first 5 seconds of the macro-pull thread.</li>
 </ul>
-<p>All four share one board model, one lower bound (a min-cost matching of boxes to goals), and a stack of deadlock detectors. Every detector is <em>sound</em>: it never declares a solvable position dead.</p>
+<p>FESS and the backward searches also look for a <a href="#meeting">position both have reached</a>, which joins two half solutions into one.</p>
+<p>All share one board model, one lower bound (a min-cost matching of boxes to goals), and a stack of deadlock detectors. Every detector is <em>sound</em>: it never declares a solvable position dead.</p>
 </div>
 
 <h3>Results at 10 seconds per level</h3>
 <div class="legend">
   <span style="--c: var(--accent)">This solver (4 threads)</span>
   <span style="--c: var(--crate)">YASS 2.153 (same machine, 1 thread)</span>
-  <span style="--c: color-mix(in srgb, var(--muted) 60%, transparent)">Festival · Sokolution (published, faster 8+ thread machine)</span>
+  <span style="--c: color-mix(in srgb, var(--muted) 60%, transparent)">Better of Festival and soksolv (published, 8 faster cores)</span>
 </div>
 <div class="scroll"><table class="score" id="score"></table></div>
-<p class="count" style="margin-top:8px; max-width:80ch">Measured on a shared 4-core machine, where repeated SokHard runs of one build vary by about ±5 levels. Festival and Sokolution numbers come from the sokobano.de Large Test Suite statistics (Ryzen 9 7900X), so compare them loosely. YASS was run on Microban and SokHard only.</p>
+<p class="count" style="margin-top:8px; max-width:80ch">Full run of December 2026 on a shared 4-core machine; repeated runs vary by a few levels. Festival and soksolv numbers are the per-level times published by soksolv, measured on 8 faster cores, so compare them loosely. YASS was run on Microban and SokHard only.</p>
 </section>
 
 <section id="primer">
@@ -244,7 +246,7 @@ pre.mermaid { background: var(--surface); border: 1px solid var(--rule); border-
 <section id="arch">
 <h2>Architecture</h2>
 <div class="prose">
-<p>A level is parsed into a <code>Board</code>. Each strategy builds the per-level tables it needs, then all four strategies race with the full time budget. The first solution stops the others and is verified by replay.</p>
+<p>A level is parsed into a <code>Board</code>. Each strategy builds the per-level tables it needs, then four threads race; two of them switch search partway through. The first solution stops the others and is verified by replay.</p>
 </div>
 <figure>
 <pre class="mermaid">
@@ -258,18 +260,29 @@ flowchart LR
   P1 --> A["Forward A* · solver.rs"]
   P1 --> F["FESS · fess.rs"]
   P1 --> K1["Greedy backward · solver.rs"]
-  P1 --> K3["Greedy backward, macro pulls"]
+  P1 --> K2["Backward with feature cells"]
+  P1 --> K3["Backward, macro pulls and cells"]
+  P1 --> O["Packing-order search · posearch.rs"]
+  D["Precalculated sets · yassdeadsets.rs"] --> O
   P2 --> A
   T1 --> A
   T1 --> F
   T1 --> K1
+  T1 --> K2
   T1 --> K3
   T2 --> F
   T3 --> F
   A --> R{"First solution · main.rs"}
+  F --> M["Meetings · meeting.rs"]
+  K1 --> M
+  K2 --> M
+  K3 --> M
+  M --> R
   F --> R
   K1 --> R
+  K2 --> R
   K3 --> R
+  O --> R
   R --> V["Replay check · verify.rs"]
 </pre>
 <figcaption>Data flow. Only a solution stops the race; an "unsolvable" verdict ends just the thread that reached it.</figcaption>
@@ -280,20 +293,26 @@ flowchart LR
 <table>
 <thead><tr><th>File</th><th class="num">Lines</th><th>Role</th></tr></thead>
 <tbody>
-<tr><td><code>src/main.rs</code></td><td class="num">407</td><td>CLI, the racing portfolio, memory watchdog, <code>--show-plan</code> diagnostics</td></tr>
-<tr><td><code>src/level.rs</code></td><td class="num">412</td><td>Parsing, the <code>Board</code>, distance tables, dead squares, symmetries, gate pushes</td></tr>
+<tr><td><code>src/main.rs</code></td><td class="num">487</td><td>CLI, the racing portfolio, memory watchdog, <code>--show-plan</code> diagnostics</td></tr>
+<tr><td><code>src/level.rs</code></td><td class="num">426</td><td>Parsing, the <code>Board</code>, distance tables, dead squares, symmetries, gate pushes</td></tr>
 <tr><td><code>src/matching.rs</code></td><td class="num">330</td><td>Incremental Hungarian algorithm for the lower bound</td></tr>
-<tr><td><code>src/solver.rs</code></td><td class="num">693</td><td>Bucket queue, forward A*, backward pull search</td></tr>
-<tr><td><code>src/fess.rs</code></td><td class="num">468</td><td>Feature-space search: cells, advisors, cyclic scheduling</td></tr>
-<tr><td><code>src/macros.rs</code></td><td class="num">639</td><td>Whole-box moves with articulation-point region data</td></tr>
-<tr><td><code>src/packing.rs</code></td><td class="num">381</td><td>Goal-filling order per goal cluster, exact consistent-filling tables</td></tr>
-<tr><td><code>src/retro.rs</code></td><td class="num">234</td><td>Relaxed backward plan with parking</td></tr>
+<tr><td><code>src/solver.rs</code></td><td class="num">837</td><td>Bucket queue, forward A*, backward pull search</td></tr>
+<tr><td><code>src/fess.rs</code></td><td class="num">533</td><td>Feature-space search: cells, advisors, cyclic scheduling</td></tr>
+<tr><td><code>src/macros.rs</code></td><td class="num">672</td><td>Whole-box moves with articulation-point region data</td></tr>
+<tr><td><code>src/packing.rs</code></td><td class="num">370</td><td>Goal-filling order per goal cluster, exact consistent-filling tables</td></tr>
+<tr><td><code>src/retro.rs</code></td><td class="num">245</td><td>Relaxed backward plan with parking</td></tr>
 <tr><td><code>src/hotspots.rs</code></td><td class="num">118</td><td>Boxes standing in other boxes' way</td></tr>
 <tr><td><code>src/deadlock.rs</code></td><td class="num">192</td><td>Freeze deadlocks, frozen-on-goal boxes as walls</td></tr>
-<tr><td><code>src/deadsets.rs</code></td><td class="num">439</td><td>Exact pair and triple deadlock tables, forward and backward</td></tr>
+<tr><td><code>src/deadsets.rs</code></td><td class="num">474</td><td>Exact pair and triple deadlock tables, forward and backward</td></tr>
 <tr><td><code>src/corral.rs</code></td><td class="num">510</td><td>PI-corral pruning and the corral deadlock mini-search</td></tr>
+<tr><td><code>src/growcorral.rs</code></td><td class="num">216</td><td>Grown corrals for A*</td></tr>
+<tr><td><code>src/meeting.rs</code></td><td class="num">79</td><td>Joins forward and backward halves</td></tr>
+<tr><td><code>src/posearch.rs</code></td><td class="num">809</td><td>Packing-order search</td></tr>
+<tr><td><code>src/yassorder.rs</code></td><td class="num">1216</td><td>YASS's packing order</td></tr>
+<tr><td><code>src/yasscorral.rs</code></td><td class="num">263</td><td>YASS's recursive corral pruning</td></tr>
+<tr><td><code>src/yassdeadsets.rs</code></td><td class="num">2759</td><td>YASS's precalculated deadlock sets</td></tr>
 <tr><td><code>src/verify.rs</code></td><td class="num">169</td><td>Walk reconstruction and replay</td></tr>
-<tr><td><code>src/tests.rs</code></td><td class="num">386</td><td>End-to-end and regression tests (modules have their own too)</td></tr>
+<tr><td><code>src/tests.rs</code></td><td class="num">492</td><td>End-to-end and regression tests (modules have their own too)</td></tr>
 </tbody>
 </table>
 </div>
@@ -432,8 +451,10 @@ flowchart LR
 <h3 id="backward">Backward search</h3>
 <div class="prose">
 <p>The backward search starts from the solved position (one root per player region of the goal-filled board) and <em>pulls</em> boxes until they sit on the start squares with the player connected to the start. Its bound is the matching over <code>start_dist</code>, and its pruning uses the backward dead squares and the mirror dead-set tables. It returns forward pushes by reversing the path.</p>
-<p>The search can run optimally (<code>f = g + h</code>), weighted, or greedily (<code>f = h</code>); the portfolio runs it greedily, twice. The two orderings solve different levels: greedy dives straight for the start position and solves many crowded levels the optimal search cannot finish, An optimal backward thread used to cover levels where greedy gets lost; a second greedy thread over macro pulls turned out to be worth more (below). The greedy search expands each position once: its ordering ignores the push count, so re-expanding a position reached again by a shorter path would only repeat work. That one rule took SokHard from about 123 to 146.</p>
-<p>The second greedy thread moves boxes with <em>macro pulls</em>: one box pulled any number of steps while the player walks freely, the same move shape FESS uses forward. Search depth then counts box moves instead of single pulls, which helps on large levels with long corridors. Alone it is much weaker on SokHard (112 levels against 152), but it solves levels nothing else does, such as XSokoban #14. A solution's macro pulls are expanded back into single pulls from each parent position before the answer is replayed. <span class="where">src/macros.rs generate_pulls, unit_pulls</span></p>
+<p>The search can run optimally (<code>f = g + h</code>), weighted, or greedily (<code>f = h</code>); the portfolio runs it greedily, in three forms. The two orderings solve different levels: greedy dives straight for the start position and solves many crowded levels the optimal search cannot finish. An optimal backward thread used to cover levels where greedy gets lost; a second greedy thread over macro pulls turned out to be worth more (below). The greedy search expands each position once: its ordering ignores the push count, so re-expanding a position reached again by a shorter path would only repeat work. That one rule took SokHard from about 123 to 146.</p>
+<p>The macro thread moves boxes with <em>macro pulls</em>: one box pulled any number of steps while the player walks freely, the same move shape FESS uses forward. Search depth then counts box moves instead of single pulls, which helps on large levels with long corridors. Alone it is much weaker on SokHard (112 levels against 152), but it solves levels nothing else does, such as XSokoban #14. A solution's macro pulls are expanded back into single pulls from each parent position before the answer is replayed. <span class="where">src/macros.rs generate_pulls, unit_pulls</span></p>
+<p><strong>Feature cells.</strong> A greedy search spends all its effort on a plateau, where the estimate stops improving. With cells the search keeps one queue per (boxes home, free-space regions) and serves the queues in turn, the idea FESS uses forward. It works as an addition, not a replacement: the single-queue search solves other levels, so both run. Adding it gained 41 levels of the Large Test Suite and lost 12.</p>
+<p id="meeting"><strong>Meetings.</strong> FESS and the backward searches post each position they expand to a shared table (<code>src/meeting.rs</code>). A position posted from both sides solves the level: the forward path to it, then the backward path from it. Neither side aims for the other, so a meeting costs one table insert per expansion. Meetings finished 471 of the 3,290 levels solved in the December 2026 run, which was the Large Test Suite plus Microban I–IV.</p>
 <div class="pointers"><span class="where">src/solver.rs:492 solve_backward</span></div>
 </div>
 <ol class="flow">
@@ -450,9 +471,10 @@ flowchart LR
 <p>The fourth thread first runs YASS's forward search for 5 seconds. It was re-derived from the YASS 2.153 source and then diff-tested against an instrumented YASS build that prints every position it expands: run both on the same level, find the first expansion where they differ, explain it, fix it, repeat.</p>
 <p><strong>The order.</strong> Put a box on every goal and peel them off backward. In each phase, every box that can be pulled off its goal to an unused start square is removed together. A box that can only move within a small part of the board is <em>parked</em> instead: pulled to a far square that becomes a temporary target, filled before its goal and left again in a later phase. Forward, the phases run in reverse. The port reproduces YASS's order exactly on every level both finish (86 of 86 XSokoban, 143 of 143 SokHard). YASS uses an order only when at least 9 goals form connected groups; elsewhere this search steps aside and the thread goes straight to backward search.</p>
 <p><strong>The search.</strong> A child's score is its pushes plus the lower bound, minus 32 per filled target, minus 2 per target the push approaches, plus 2·(1 + the pushed box's distance to the nearest open target). An approaching push is refunded one push later, so marching one box home lowers the score by at least one per push. A child no worse than its parent and the best open entry is expanded at once, depth first, inside the generation loop, so the search walks almost straight along the order. A box leaving a target of an earlier phase sets the phase back.</p>
-<p><strong>What the diff test found.</strong> Five details the first re-derivation missed: goals used for parking appear in two phases (dropping them stalled #69 exactly there); a box frozen on a later phase's goal costs half the lower bound; a strictly shorter path takes over a position not yet expanded; generation order (last pushed box first, then ascending or descending by push parity; up, left, down, right); and grown corrals, whose pushes keep the parent's score. Turning parts of YASS off showed what carries its search: room pruning nothing, corral pruning a lot, its deadlock-set database a lot (#11 needs 7k positions with it and 67k without). That database is not ported, so XSokoban #11, #28 and #31 remain out of reach.</p>
+<p><strong>What the diff test found.</strong> Five details the first re-derivation missed: goals used for parking appear in two phases (dropping them stalled #69 exactly there); a box frozen on a later phase's goal costs half the lower bound; a strictly shorter path takes over a position not yet expanded; generation order (last pushed box first, then ascending or descending by push parity; up, left, down, right); and grown corrals, whose pushes keep the parent's score. Turning parts of YASS off showed what carries its search: room pruning nothing, corral pruning a lot, its deadlock-set database a lot (#11 needs 7k positions with it and 67k without). That database has since been ported (below).</p>
 <p><strong>A second round of diff-testing</strong> (against YASS with its deadlock sets switched off, so differences point at the search) found three more: YASS's corral pruning is recursive, examining every unreachable area a push depends on as a corral of its own, adopting one that stands alone and combining the rest; after a <em>tunnel</em> push (a box entering a passage one square wide) only that box moves next; and positions rescored by a shorter path must leave the open list, or their stale entries block dives.</p>
-<p><strong>Learned dead corrals.</strong> YASS learns deadlock patterns from corrals during the search. Here: if a corral's boxes, alone on the board with the player where it is, can never all stand on goals, they are dead in every position that contains them with the player shut out, because removing boxes never makes a position harder. A box pushed out of the corral counts as escaped, an optimistic relaxation, so the check stays a proof; it is capped at 500 positions and 5 boxes. Each proof becomes a pattern tested on every later push. Ablating YASS showed its learned and precalculated sets matter on different levels; the precalculated capacity sets are not ported.</p>
+<p><strong>Learned dead corrals.</strong> YASS learns deadlock patterns from corrals during the search. Here: if a corral's boxes, alone on the board with the player where it is, can never all stand on goals, they are dead in every position that contains them with the player shut out, because removing boxes never makes a position harder. A box pushed out of the corral counts as escaped, an optimistic relaxation, so the check stays a proof; it is capped at 500 positions and 5 boxes. Each proof becomes a pattern tested on every later push. Ablating YASS showed its learned and precalculated sets matter on different levels.</p>
+<p><strong>Precalculated sets.</strong> <code>src/yassdeadsets.rs</code> ports the other kind: "at most <em>k</em> boxes may stand on these squares", some only while the player is outside. Each set is proved on its own, so generation can stop at its time limit and keep what it has.</p>
 <p>It solves XSokoban #50, #66, #69 and #85 and Sasquatch #36, which no other thread solves at 10 s, all within 5 seconds; with a 5 second slice no level was lost on any pack.</p>
 </div>
 <div class="pointers"><a href="https://github.com/rkirov/sokoban-ai/blob/f48eee90af0f8c6dcbfc347302ba0019d3afa229/src/yassorder.rs#L71" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><span class="where">src/yassorder.rs:71 compute</span></a><a href="https://github.com/rkirov/sokoban-ai/blob/f48eee90af0f8c6dcbfc347302ba0019d3afa229/src/posearch.rs#L135" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><span class="where">src/posearch.rs:135 score</span></a><a href="https://github.com/rkirov/sokoban-ai/blob/f48eee90af0f8c6dcbfc347302ba0019d3afa229/src/posearch.rs#L111" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><span class="where">src/posearch.rs:111 after_leaving</span></a><a href="https://github.com/rkirov/sokoban-ai/blob/f48eee90af0f8c6dcbfc347302ba0019d3afa229/src/posearch.rs#L284" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><span class="where">src/posearch.rs:284 expand</span></a><a href="https://github.com/rkirov/sokoban-ai/blob/f48eee90af0f8c6dcbfc347302ba0019d3afa229/src/main.rs#L91" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><span class="where">src/main.rs:91 po+macro</span></a><a href="https://github.com/rkirov/sokoban-ai/blob/ca113da5ce04fd15819f8de3cf9294b65bc559f7/src/yasscorral.rs#L53" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><span class="where">src/yasscorral.rs:53 analyze</span></a><a href="https://github.com/rkirov/sokoban-ai/blob/ca113da5ce04fd15819f8de3cf9294b65bc559f7/src/yasscorral.rs#L99" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><span class="where">src/yasscorral.rs:99 examine</span></a><a href="https://github.com/rkirov/sokoban-ai/blob/ca113da5ce04fd15819f8de3cf9294b65bc559f7/src/posearch.rs#L472" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><span class="where">src/posearch.rs:472 learn_dead_corral</span></a><a href="https://github.com/rkirov/sokoban-ai/blob/ca113da5ce04fd15819f8de3cf9294b65bc559f7/src/posearch.rs#L559" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><span class="where">src/posearch.rs:559 never_all_home</span></a><a href="https://github.com/rkirov/sokoban-ai/blob/ca113da5ce04fd15819f8de3cf9294b65bc559f7/src/posearch.rs#L630" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><span class="where">src/posearch.rs:630 tunnel</span></a></div>
@@ -507,20 +529,20 @@ flowchart LR
 
 <section id="portfolio">
 <h2>Portfolio and safety</h2>
-<pre class="code"><span class="c">// src/main.rs:41</span>
+<pre class="code"><span class="c">// src/main.rs</span>
 <span class="k">const</span> DEFAULT: [Strategy; 4] =
-    [Strategy::Optimal, Strategy::Fess, Strategy::Backward(0), Strategy::PoThenMacro];</pre>
+    [Strategy::OptimalThenCells, Strategy::Fess, Strategy::Backward(0), Strategy::PoThenMacro];</pre>
 <div class="twocol">
   <div class="card"><h4>Only solutions stop the race</h4><p>Solutions are verified by replay, but "unsolvable" verdicts cannot be. A verdict therefore ends only its own thread, so one unsound strategy cannot stop the others. If a solution appears after another thread claimed "unsolvable", the program prints a soundness warning. <span class="where">src/main.rs:94 solve_auto</span></p></div>
-  <div class="card"><h4>Optimal when possible</h4><p>Earlier strategies win ties and forward A* is first. So a reported solution is push-optimal whenever A* finished within the budget.</p></div>
+  <div class="card"><h4>Optimal when possible</h4><p>Earlier strategies win ties and forward A* is first. A* has the first 2 seconds of its thread, and the solutions it finds are push-optimal. Its thread's label, <code>optimal+cells</code>, also covers the backward search that follows, whose solutions need not be. Use <code>--mode optimal</code> when that matters.</p></div>
   <div class="card"><h4>Memory watchdog</h4><p>A background thread polls resident memory from <code>/proc/self/status</code>. At the limit (default half of RAM, or <code>--memory-limit</code>) it stops every search, which then reports a timeout instead of exhausting the machine. FESS also caps its queue at 20 million moves. <span class="where">src/main.rs:140</span></p></div>
-  <div class="card"><h4>Why these four</h4><p>Each strategy was measured for the levels only it solves, then head-to-head on every pack. The two greedy backward threads differ only in move shape, yet each solves levels the other cannot: single pulls dominate SokHard, macro pulls reach levels like XSokoban #14. They replaced an optimal and a weighted backward thread, gaining SokHard, Sasquatch, XSokoban and Microban levels. The packing-order search shares the macro thread: alone as a fifth thread it cost SokHard 4–8 levels (four cores), while a 5 second slice keeps every level and adds five.</p></div>
+  <div class="card"><h4>Why these four</h4><p>Each strategy was measured for the levels only it solves, then head-to-head on every pack. The greedy backward searches differ only in move shape and queueing, yet each solves levels the others cannot: single pulls dominate SokHard, macro pulls reach levels like XSokoban #14. The first two replaced an optimal and a weighted backward thread, gaining SokHard, Sasquatch, XSokoban and Microban levels. The packing-order search shares the macro thread: alone as a fifth thread it cost SokHard 4–8 levels (four cores), while a 5 second slice keeps every level and adds five.</p></div>
 </div>
 </section>
 
 <section id="tests">
 <h2>Tests</h2>
-<div class="prose"><p><code>cargo test --release</code> runs 36 tests in about 20 seconds. The strongest ones use an independent oracle (brute force, or replaying real solutions) rather than hand-written expectations. CI also requires a Microban I smoke run at 2 s per level to solve at least 150 of 155, and checks that corral pruning leaves optimal push counts unchanged.</p></div>
+<div class="prose"><p><code>cargo test --release</code> runs 44 tests in about 20 seconds. The strongest ones use an independent oracle (brute force, or replaying real solutions) rather than hand-written expectations. CI also requires a Microban I smoke run at 2 s per level to solve at least 150 of 155, and checks that corral pruning leaves optimal push counts unchanged.</p></div>
 <div class="scroll">
 <table>
 <thead><tr><th>Invariant</th><th>How it is checked</th><th>Test</th></tr></thead>
@@ -548,13 +570,13 @@ flowchart LR
 ./target/release/sokoban-solver levels/microban1.txt                 <span class="c"># all levels, default portfolio</span>
 ./target/release/sokoban-solver levels/microban1.txt --level 42     <span class="c"># one level</span>
 ./target/release/sokoban-solver levels/xsokoban.txt --time-limit 60 <span class="c"># seconds per level</span>
-./target/release/sokoban-solver f.txt --portfolio optimal,fess,backward:2
+./target/release/sokoban-solver f.txt --portfolio optimal+cells,fess,backward-greedy
 ./target/release/sokoban-solver f.txt --mode optimal                <span class="c"># or fess, backward, weighted:W, greedy</span>
 ./target/release/sokoban-solver f.txt --memory-limit 2              <span class="c"># GB (default: half of RAM)</span>
 ./target/release/sokoban-solver f.txt --solutions out.sok --quiet   <span class="c"># write LURD solutions</span>
 ./target/release/sokoban-solver f.txt --show-plan                   <span class="c"># print packing and relaxed plans</span>
 ./target/release/sokoban-solver f.txt --no-corral                   <span class="c"># disable corral pruning</span></pre>
-<div class="prose"><p>Each output line names the level, the push and move counts, nodes, time, and which strategy won (for example <code>[backward]</code>).</p></div>
+<div class="prose"><p>Each output line names the level, the push and move counts, nodes, time, and which strategy won (for example <code>[backward-greedy]</code>).</p></div>
 </section>
 
 <section id="limits">
@@ -564,8 +586,9 @@ flowchart LR
 </div>
 <figure class="chart" id="chartCal"></figure>
 <div class="twocol">
-  <div class="card"><h4>Large levels</h4><p>XSokoban (74/90) and Holland (62/81) are not limited by time. On most XSokoban misses FESS reaches a near-complete position that is already dead, and the fatal move happened many moves earlier, for example a box plugging the only door to the goal room. The rest stall early because the plan gives no sense of progress (diagonal goal rooms, parking plans). Festival-style learned deadlock patterns were built and measured, but their proofs did not succeed within a useful budget here.</p></div>
-  <div class="card"><h4>Dense levels</h4><p>SokHard is limited only by time: every level is solved within 40 s, almost all by the greedy backward thread, so its speed converts directly into solves. Sasquatch runs into the memory cap after 25–50 s.</p></div>
+  <div class="card"><h4>Small open levels</h4><p>Most of the gap to soksolv and Festival is in the Sven pack (1,331 of 1,623, against 1,515 and 1,387). Many misses have only 12–17 boxes and take the others a second or less, so ordering, not speed, is what is missing.</p></div>
+  <div class="card"><h4>Large levels</h4><p>XSokoban (75/90) and Holland (63/81) are not limited by time. On most XSokoban misses FESS reaches a near-complete position that is already dead, and the fatal move happened many moves earlier, for example a box plugging the only door to the goal room. The rest stall early because the plan gives no sense of progress (diagonal goal rooms, parking plans). Festival-style learned deadlock patterns were built and measured, but their proofs did not succeed within a useful budget here.</p></div>
+  <div class="card"><h4>Dense levels</h4><p>SokHard is limited only by time: in October 2026 every level was solved within 40 s, almost all by the greedy backward thread, so its speed converts directly into solves. Sasquatch runs into the memory cap after 25–50 s.</p></div>
   <div class="card"><h4>Reinforcement learning</h4><p>Only after the classical techniques are exhausted, and only as an advisor inside FESS, never as something that prunes.</p></div>
 </div>
 
@@ -801,16 +824,18 @@ flowchart LR
 
   // Results table.
   const SCORE = [
-    ["Microban I–IV", 493, 490, "490", 477, null, null],
-    ["XSokoban", 90, 74, "74", null, 88, 85],
+    ["Whole Large Test Suite", 3272, 2799, "2,799", null, 2864, 3074],
+    ["Sven", 1623, 1331, "1,331", null, 1387, 1515],
+    ["SokHard", 163, 158, "158", 117, 146, 157],
     ["SokEvo", 107, 107, "107", null, 107, 107],
-    ["Grigr2001", 100, 93, "93", null, 96, 96],
-    ["Holland", 81, 62, "62", null, 65, 68],
-    ["Sasquatch", 50, 34, "34", null, 41, 43],
-    ["SokHard", 163, 158, "158", 117, 134, 163]
+    ["Grigr2001", 100, 94, "94", null, 96, 98],
+    ["XSokoban", 90, 75, "75", null, 88, 89],
+    ["Holland", 81, 63, "63", null, 65, 72],
+    ["Sasquatch", 50, 36, "36", null, 40, 47],
+    ["Microban I–IV", 493, 491, "491", 477, null, null]
   ];
   const st2 = document.getElementById("score");
-  st2.innerHTML = "<thead><tr><th>Pack</th><th class='num'>Levels</th><th class='num'>This solver</th><th class='num'>YASS</th><th class='num'>Festival / Sokolution</th><th>Solved fraction</th></tr></thead>";
+  st2.innerHTML = "<thead><tr><th>Pack</th><th class='num'>Levels</th><th class='num'>This solver</th><th class='num'>YASS</th><th class='num'>Festival / soksolv</th><th>Solved fraction</th></tr></thead>";
   const tb = document.createElement("tbody");
   for (const [name, n, me, meLabel, yass, fest, soko] of SCORE) {
     const tr = document.createElement("tr");

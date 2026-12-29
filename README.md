@@ -1,9 +1,8 @@
 # sokoban-solver
 
-A Sokoban solver in Rust. It races several complementary searches, the
-strongest of which is a feature-space search (after Festival's FESS) over
-macro moves, guided by packing plans computed backward from the goal, with
-a stack of provably sound deadlock detectors. Every technique here was
+A Sokoban solver in Rust. It races several complementary searches,
+among them a feature-space search (after Festival's FESS) over macro moves,
+guided by packing plans computed backward from the goal, with a stack of provably sound deadlock detectors. Every technique here was
 re-derived from first principles, measured on real levels, and kept only if
 it helped; several that did not are listed at the end.
 
@@ -18,7 +17,7 @@ cargo build --release
 ./target/release/sokoban-solver levels/microban1.txt                  # solve all levels (portfolio)
 ./target/release/sokoban-solver levels/microban1.txt --level 42      # one level
 ./target/release/sokoban-solver levels/xsokoban.txt --time-limit 60  # per-level budget (seconds)
-./target/release/sokoban-solver f.txt --portfolio optimal,fess,backward:2 # choose the racing strategies
+./target/release/sokoban-solver f.txt --portfolio optimal+cells,fess,backward-greedy # choose the racing strategies
 ./target/release/sokoban-solver f.txt --mode optimal                 # push-optimal A* only
 ./target/release/sokoban-solver f.txt --mode fess                    # feature-space search only
 ./target/release/sokoban-solver f.txt --mode backward                # pull search from the goal
@@ -35,20 +34,32 @@ against the original level text before it is reported.
 
 ### Portfolio (`main.rs`)
 
-Four threads race with the full time budget each; the first *solution*
-stops the others. Default: push-optimal A\* (reported solutions are optimal
-whenever it finishes first), FESS, greedy backward (pull) search over
-single pulls, and a fourth thread that runs the packing-order search for
-5 s and then greedy backward search over macro pulls (one box pulled any
-distance) — the two backward move shapes solve different levels. The portfolio was chosen by measuring each strategy's
-*unique* solves and then head-to-head on every pack (bidirectional search
-and staged weighted forward A\* were removed: they added no solves).
+Four threads race; the first *solution* stops the others. By default:
+
+1. Push-optimal A\* for 2 s (reported solutions are optimal when it
+   finishes first), then greedy backward search over feature cells. A\*
+   rarely solves a level later than that.
+2. FESS.
+3. Greedy backward (pull) search from a single queue.
+4. The packing-order search for 5 s, then greedy backward search over
+   feature cells with macro pulls (one box pulled any distance).
+
+The three backward searches solve different levels. The portfolio was chosen
+by measuring each strategy's *unique* solves and then head-to-head on every
+pack.
 
 An "unsolvable" verdict only ends the thread that reached it: solutions are
 verified by replay, verdicts are not, so one unsound strategy cannot stop
 the rest. A solution found after another thread claimed "unsolvable" is
 reported as a soundness bug. A memory watchdog polls the process's resident
 memory and stops the searches (reported as a timeout) at the limit.
+
+### Where searches meet (`meeting.rs`)
+
+FESS and the backward searches post every position they expand in a shared
+table. A position posted from both sides solves the level: the forward path
+to it, then the backward path from it. Neither side aims for the other, but
+both run anyway, so a meeting costs one table insert per expansion.
 
 ### Packing-order search (`posearch.rs`, `yassorder.rs`)
 
@@ -60,7 +71,7 @@ area on far squares (a parking square is a temporary target, filled before
 its goal and left again later). Its output matches YASS's exactly on every
 level both finish (XSokoban 86/86, SokHard 143/143). YASS only uses an order
 when at least 9 goals form connected groups; elsewhere the search steps
-aside.
+aside, or follows our own relaxed plan (`retro.rs`) if that finds one.
 
 The search scores a child by the pushed box's own distance to the nearest
 open target of the current phase (weight 2), minus 2 per target the push
@@ -84,6 +95,10 @@ player shut out is cut. Removing boxes never makes a position harder, so
 the pattern holds in any position. This is YASS's dynamic deadlock-set idea;
 ablating YASS showed its learned and precalculated sets matter on different
 levels (#28 needs both, #31 the learned ones, #11 the precalculated ones).
+
+The precalculated sets are in `yassdeadsets.rs`: "at most k boxes may stand
+on these squares", some only while the player is outside. Each set is proved
+on its own, so generation can stop at its time limit and keep what it has.
 
 It solves XSokoban 50, 66, 69, 85 and Sasquatch 36 within 5 s; given a 5 s
 slice it costs nothing elsewhere.
@@ -158,44 +173,59 @@ that plan instead.
 (incremental Hungarian, `matching.rs`), and the backward (pull) search,
 optimal, weighted or greedy.
 
+A greedy search spends all its effort on a plateau, where the estimate stops
+improving. With feature cells (`CellQueues`) the backward search keeps one
+queue per (boxes home, free-space regions) and serves the queues in turn, the
+idea FESS uses forward. It works as an addition, not a replacement: the
+single-queue search solves other levels, so both run.
+
 ## Benchmarks
 
 Per-level time limit 10 s, 4-core machine, full default portfolio.
 
-| Set | Levels | This solver | Same machine: YASS 2.153 | Published @10 s: Festival / Sokolution* |
-|-----|--------|-------------|--------------------------|------------------------------------------|
-| Microban I–IV | 493 | **490** | 477 | — |
-| XSokoban | 90 | **74** | — | 88 / 85 |
-| SokEvo | 107 | **107** | — | 107 / 107 |
-| Grigr2001 | 100 | **93** | — | 96 / 96 |
-| Holland | 81 | **62** | — | 65 / 68 |
-| Sasquatch | 50 | **34** | — | 41 / 43 |
-| SokHard | 163 | **158** | 117 | 134 / 163 |
+The [Large Test Suite](https://sourceforge.net/projects/sokoban-solver-statistics/) has 3,272 levels in 20 packs.
+Full run of December 2026, one level at a time:
 
-\* From the sokobano.de solver statistics (Large Test Suite), measured on a
-Ryzen 9 7900X with 8+ threads — not directly comparable. YASS was built from
-source and run single-threaded on the same 4-core machine as this solver.
+| Pack | Levels | This solver | soksolv* | Festival* |
+|------|--------|-------------|----------|-----------|
+| **Whole suite** | 3,272 | **2,799** | 3,074 | 2,864 |
+| Sven | 1,623 | **1,331** | 1,515 | 1,387 |
+| SokHard | 163 | **158** | 157 | 146 |
+| SokEvo | 107 | **107** | 107 | 107 |
+| Grigr2001 | 100 | **94** | 98 | 96 |
+| XSokoban | 90 | **75** | 89 | 88 |
+| Holland | 81 | **63** | 72 | 65 |
+| Sasquatch (first pack) | 50 | **36** | 47 | 40 |
+| Sasquatch II–VII | 300 | **181** | 234 | 181 |
+| Other packs | 758 | **754** | 755 | 754 |
 
-Progress since September 2026 (same machine, 10 s): XSokoban 16 → 74,
-Microban 480 → 490, SokHard 61 → 158 (runs vary by a few levels on
-this shared machine), Sasquatch 26 → 34, Holland 57 → 62. On SokHard this is ahead of YASS
-(117 on the same machine), Festival (134) and Takaken (139) as published
-on a faster machine; only Sokolution (163) solves more.
+\* Solved within 10 s according to the per-level times published by
+[soksolv](https://github.com/healeycodes/soksolv), measured on 8 faster cores,
+so a yardstick rather than a direct comparison.
+
+Microban I–IV: 491 of 493. YASS 2.153, built from source and run
+single-threaded on the same machine as this solver, solves 477 of those and
+117 of SokHard.
+
+soksolv is clearly ahead overall. Scores vary by a few levels between runs.
+To repeat the run, `levels/fetch-lts.sh` downloads the suite (it is
+copyrighted, so not included here) and `bench.py` runs and compares builds.
 
 ## Open problems and next steps
 
-- **YASS's precalculated deadlock sets** (XSokoban 11, 28, 31): learned
-  dead corrals are in, but YASS also precomputes ~500 capacity sets per
-  level ("at most k more boxes in these squares", many requiring the player
-  outside); without them YASS needs 2.5× the positions on #11.
-- **Large levels** (XSokoban 74/90, Holland 62/81): not time-bound — a 60 s
+- **Small open levels** (Sven): most of the gap to soksolv and Festival is
+  here. Many misses have only 12–17 boxes and take the others a second or
+  less, so ordering, not speed, is what is missing.
+- **More meetings**: most levels gained by the feature cells are solved by a
+  forward and a backward search meeting. Neither side aims for the other yet.
+- **Large levels** (XSokoban 75/90, Holland 63/81): not time-bound — a 60 s
   run solved only 4 of XSokoban's then 23 misses. FESS's best positions on the
   misses are provably dead (all but 2–4 boxes packed in a way that cannot
   be completed), so the lever is recognising those dead ends early:
   deadlock patterns learned from stalled positions (proofs currently cost
   2–30 s, too slow at 10 s), and FESS features beyond packing, regions and
   hotspots.
-- **Dense levels** (Sasquatch 29/50, SokHard misses): mostly time-bound —
+- **Dense levels** (Sasquatch 36/50, SokHard misses): mostly time-bound —
   most SokHard misses solve within 60 s, largely by the backward threads —
   so backward-search speed keeps paying off.
 - **Reinforcement learning** only after the classical techniques are

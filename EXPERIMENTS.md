@@ -175,6 +175,9 @@ Same-machine reference: YASS 2.153 solves 117 SokHard levels at 10 s
 
 ## Calibration facts
 
+- December 2026, full Large Test Suite at 10 s with the feature cells and
+  dead-set time-limit fix (2b5182f): 2,799 of 3,272, up from 2,759.
+  Microban I–IV: 491 of 493.
 - October 2026, after greedy backward search and the faster triple check:
   all 17 SokHard levels missed at 10 s are solved within 40 s (slowest
   37.5 s, 14 of them by greedy backward search), so SokHard is purely
